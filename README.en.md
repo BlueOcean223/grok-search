@@ -169,9 +169,9 @@ Supported variables:
 | `GROK_API_KEY` | `apiKey` | Yes for search | `search.js` | API key for `GROK_API_URL`. |
 | `GROK_API_PROVIDER` | `apiProvider` | No | `search.js` | Selects the Responses tool request format, not an additional search source. Accepts `xai`, `openrouter`, or `openai-compatible`; inferred from the URL when omitted. |
 | `GROK_MODEL` | `model` | No | `search.js` | Defaults to `grok-4.3`. Avoid `grok-4.6`: in about one web search in six it stops writing at its first inline citation and returns only the opening of the answer (reproduced on `api.x.ai` and relays, 2026-10-10); `grok-4.7` does not. |
-| `GROK_RESPONSES_MAX_TURNS` | `responsesMaxTurns` | No | Responses | Responses agentic turn limit; a hard cap for X search only, web search is not bound by it. Default: `3`. |
+| `GROK_RESPONSES_MAX_TURNS` | `responsesMaxTurns` | No | Responses | Requested turn limit (default `3`). One turn may contain several calls; this is not a billing cap. |
 | `GROK_RESPONSES_REASONING_EFFORT` | `responsesReasoningEffort` | No | Responses | Default: `low`. |
-| `GROK_RESPONSES_PARALLEL_TOOL_CALLS` | `responsesParallelToolCalls` | No | Responses | `true` / `false`; not sent unless set. `false` makes Grok run one server-side tool call per turn; `api.x.ai` and relays that pass it through echo `false` and X search drops to one call per turn, so `max_turns` becomes a hard cap (2026-09-08: grok-4.5 via a relay went from 7–14 calls to 3 at a third of the cost; grok-4.6, direct or via the same relay, runs 3–4 calls on its own and gained nothing, so add it when `responses_tool_calls.total` is above 6). Relays that ignore it echo `true`. `max_tool_calls` is ignored by xAI and by relays, so it is not wired. CLI: `--responses-parallel-tool-calls false`. |
+| `GROK_RESPONSES_PARALLEL_TOOL_CALLS` | `responsesParallelToolCalls` | No | Responses | `true` / `false`; omitted by default. `--responses-parallel-tool-calls false` requests serial calls. Relays may ignore it; check `diagnostics.responses_tool_calls.total`. |
 | `GROK_RESPONSES_ALLOWED_DOMAINS` | `responsesAllowedDomains` | No | Responses | Comma-separated domain allow-list, max 5; mutually exclusive with excluded domains. |
 | `GROK_RESPONSES_EXCLUDED_DOMAINS` | `responsesExcludedDomains` | No | Responses | Comma-separated domain deny-list, max 5; mutually exclusive with allowed domains. |
 | `GROK_SEARCH_SOURCE` | `searchSource` | No | Responses | Default search source: `web`, `x`, or `both`. Default: `web`. |
@@ -231,8 +231,11 @@ node scripts/search.js --max-sources 8 "query"
 node scripts/search.js --deadline 120 "query"
 node scripts/search.js --full-sources "debug provider raw"
 node scripts/search.js --responses-openrouter-engine exa "strict web-only query"
-node scripts/search.js --source x --responses-parallel-tool-calls false "query"   # one tool call per turn, cheaper
+node scripts/search.js --source x --responses-parallel-tool-calls false "query"
+node scripts/search.js --search-budget 2 "What is MCP's default readOnlyHint? Cite the official specification."
 ```
+
+`--search-budget N` suggests a search count in the prompt (positive integer, default 6). X gets up to 4 of those searches. Exceeding an explicit budget adds a warning, not an error. This is not a billing cap; page reads may cost extra. Leave the search deadline at 240s or allow at least 120s when possible. The upstream may keep billing after a client timeout.
 
 Only Grok reads the query, so write it as the question you want answered, with the fields you need. In a side-by-side on 2026-10-19 (`benchmarks/supplement-compare.mjs`), a full question and "short keywords plus `--instructions`" both got all 13 current-fact questions right and split the 6 research questions; the full question cost slightly less.
 
@@ -286,7 +289,7 @@ Post text and dates are not in the card; `answer.text` attributes each X claim b
 
 Until 2026-10-19, Tavily Search and Firecrawl Search ran the same query beside Grok and their results were appended as extra source cards. They were removed that day: over a month of real sessions (245 searches) agents used 10 of their extra-only URLs, they never stood in for a failed Grok call, and they used about 470 Firecrawl credits a month that fetch needs. The data is in `benchmarks/search-extra-compare.mjs` and `benchmarks/supplement-compare.mjs`. `--extra` / `--no-extra` went with them and are now unknown arguments.
 
-Every Grok failure is an error. A 402, a quota error code, or a 429 whose body mentions quota / credits / billing is `GROK_QUOTA_EXHAUSTED` (`diagnostics.grok_error.code: QUOTA_EXHAUSTED`); a plain 429 that survived the retries is `GROK_RATE_LIMITED` (`RATE_LIMITED`); other failures keep the upstream message.
+A relay may return 401 “Invalid token” when the account is out of funds. `GROK_AUTH_FAILED` and `GROK_QUOTA_EXHAUSTED` pause searches for 60s for that endpoint and key (`diagnostics.grok_error.cooldown_until`). A new key works immediately. After topping up, `node scripts/search.js --retry-now "original question"` bypasses the pause once and success clears it. Fetch and Map are unaffected.
 
 Firecrawl Keyless includes 1,000 credits per month and additional undisclosed daily IP limits. A free API key keeps the same monthly credits but provides higher rate limits, account-scoped usage, and access to more endpoints.
 
@@ -309,6 +312,8 @@ Default fetch output is a 12,000-character preview (`--max-chars` changes it). W
 node scripts/fetch.js --offset 12000 https://example.com
 ```
 
+To locate a passage, use `node scripts/fetch.js https://example.com --find "rate limit" --context 1000`. This searches the entire text for a case-insensitive literal and merges adjacent or overlapping excerpts. Context is characters per side (default 300, zero allowed). `content.match_count` counts all matches, with a notice for zero matches. Do not combine with `--offset`. `--max-chars` and the 45KB limit apply to excerpts; the cache, run record and `full_path` keep the original text.
+
 Fetching the same URL again within 15 minutes reads a local cache (`<stateDir>/fetch-cache/`) instead of calling a provider, after Claude Code WebFetch's 15-minute cache. `auto` reuses only what an earlier `auto` fetch returned; an explicit provider reuses results that provider produced, so switching provider still asks the new one. A hit sets `diagnostics.cache` to `{ hit, fetched_at, age_seconds }` and leaves `provider_attempts` empty. Failures are not cached, and neither are fallbacks (a result obtained after Firecrawl or Tavily failed, or the Direct text used after both did), since the failure may be over by the next call; `--no-cache` fetches anew. The hint on a cut text says how many minutes the cached copy has left, and a continuation reuses the full-text file the first run wrote. `--offset` on a new fetch (the cache expired, or `--no-cache`) opens the text with a line saying the offset may not line up with the earlier copy. The reason: in the sessions up to 2026-10-09, 12 of the 109 URLs fetched in a session were fetched again within about three minutes, because the agent filtered the same page with another script or wanted to see past the preview.
 
 Notices that change how the text should be read also open `content.text`: the page redirected to the site's home page, Direct got nothing beyond the title, an X page came back unvalidated. They stay in `diagnostics.warnings` too. Agents often print only `content.text`: up to 2026-10-09, Claude Code printed `diagnostics.warnings` once in about 105 calls.
@@ -320,6 +325,8 @@ Direct (asks for Markdown) -> Firecrawl Scrape -> Tavily Extract -> the Direct t
 ```
 
 The first step requests the page with `Accept: text/markdown, text/html;q=0.9, */*;q=0.8`, and anything that is not HTML is taken as served (decoded by the charset the response declares, JSON re-indented; text with no declared charset that does not decode as UTF-8 goes on to the next provider). Sites that negotiate content send the page as Markdown without navigation, for example code.claude.com, platform.openai.com and sites on Cloudflare's Markdown for Agents. Plain-text files and JSON APIs are also fetched in this step. Tried on 153 HTML URLs from the run records on 2026-10-10, 45 answered with Markdown. This step only probes, with a 15-second timeout (the slowest of the 60 HTML pages compared that day took Direct 6.3 s), so a stalled site does not hold up the providers after it.
+
+In `auto`, clear 404s for static files or API resources stop before paid extractors. Ordinary HTML 404s still fall through. Use an explicit `--provider` to try another service.
 
 An HTML page goes to Firecrawl. If Firecrawl errors, reports a target status of 400 or more, returns nothing or is rate-limited (429), the page goes to Tavily. If both fail, the Direct text from the first step is returned without fetching again.
 
@@ -337,7 +344,7 @@ Firecrawl reports the target page's status with its markdown: a page with a stat
 
 Firecrawl Scrape uses Keyless without a key and automatically sends a Bearer token when `FIRECRAWL_API_KEY` is configured. The active mode is exposed as `diagnostics.firecrawl_auth_mode`.
 
-X posts (`x.com/<handle>/status/<id>`) under `--provider auto` try Direct first regardless of keys, and count as success only when the page names the handle, carries a date, and has non-boilerplate text (main post only). If validation fails, Tavily runs and then Firecrawl (X pages keep Tavily first, since Firecrawl bills about 30 credits for one); if that is unavailable too, the Direct text is returned with a warning. The 2026-09-08 side-by-side is the reason: Tavily is fast and free but returned one of three posts without a date and timed out on another; Firecrawl costs about 30 credits and 10+ seconds per post in exchange for ISO timestamps, engagement counts and the thread. Use `--provider firecrawl` explicitly when you need the thread. Any fetch with `credits_used >= 10` adds a cost warning to `diagnostics.warnings`.
+X posts (`x.com/<handle>/status/<id>`) under `--provider auto` try Direct first regardless of keys, and count as success only when the page names the handle, carries a date, and has non-boilerplate text (main post only). If validation fails, Tavily runs and then Firecrawl (X pages keep Tavily first, to save Firecrawl credits; see `provider_attempts[].credits_used` for actual usage); if that is unavailable too, the Direct text is returned with a warning. The 2026-09-08 side-by-side is the reason: Tavily is fast and free but returned one of three posts without a date and timed out on another; Firecrawl costs about 30 credits and 10+ seconds per post in exchange for ISO timestamps, engagement counts and the thread. Use `--provider firecrawl` explicitly when you need the thread. Any fetch with `credits_used >= 10` adds a cost warning to `diagnostics.warnings`.
 
 X redirects `/<anyhandle>/status/<id>` to the real handle; validation uses the redirected URL.
 
@@ -359,7 +366,7 @@ Tavily Map -> Direct Map
 
 Both providers return only this site's pages at or under the URL's path, the scope Firecrawl's crawl uses by default; map the site root for the whole site. Tavily gets `select_paths` (such as `^/docs(/.*)?$`) and `allow_external: false` for this: on 2026-09-28, docs.fiat24.com/user mapped to 20 URLs, 4 under /products and /legal and 2 on gitbook.com; with the two parameters on 10-10 it gave the 14 under /user. A URL that names a file (such as `/docs/index.html`) maps its directory.
 
-Without `TAVILY_API_KEY`, Tavily Map is unavailable and `map.js` falls back to Direct Map; it also falls back when Tavily Map returns an empty list (with an explicit `--provider tavily` the empty list is returned with a warning). Direct Map takes the links on the requested page, then the site's sitemaps (those robots.txt declares, `/sitemap.xml`, and `<path>/sitemap.xml` for a URL with a path; sitemap indexes are expanded, up to 10 files). It filters to the scope above and a warning counts what was left out. When the requested page redirects to another host or path (example.com to www.example.com), the scope is where it landed, with a warning. It ignores `--instructions` and supports only `--max-depth 1`.
+`auto` tries Direct Map if Tavily is unavailable, returns nothing, or only repeats the entry URL when `--limit` exceeds 1. If Direct finds nothing new, the original entry is kept with a warning. Explicit `--provider tavily` never switches providers. Direct Map takes the links on the requested page, then the site's sitemaps (those robots.txt declares, `/sitemap.xml`, and `<path>/sitemap.xml` for a URL with a path; sitemap indexes are expanded, up to 10 files). It filters to the scope above and a warning counts what was left out. When the requested page redirects to another host or path (example.com to www.example.com), the scope is where it landed, with a warning. It ignores `--instructions` and supports only `--max-depth 1`.
 
 `--timeout` (default 150s) is the crawl budget handed to Tavily Map; Direct Map's own requests for robots.txt, the sitemaps and the page use a separate `--direct-timeout` (default 30s), so one stalled request cannot consume most of the command deadline. Both values are recorded in `diagnostics.options`.
 
@@ -407,9 +414,10 @@ node scripts/search.js "What changed in the latest Node.js LTS?"
 
 - `GROK_API_URL 未配置`: set `GROK_API_URL` before using `search.js`.
 - `GROK_API_KEY 未配置`: set `GROK_API_KEY` before using `search.js`.
-- `GROK_QUOTA_EXHAUSTED`: Grok quota is exhausted (402, a quota error code, or a 429 that mentions quota).
+- `GROK_AUTH_FAILED`: 401 denial. Check relay balance, account status, endpoint and key.
+- `GROK_QUOTA_EXHAUSTED`: HTTP 402, a quota error code, or a 401/429 with a clear quota signal.
 - `GROK_RATE_LIMITED`: Grok still returned a plain 429 (no quota signal) after the retries.
-- A provider attempt with `skipped: true` and `cooldown until …`: Firecrawl is in its post-quota cooldown. Delete `<stateDir>/firecrawl-cooldown.json` or pass `--provider firecrawl` explicitly to force a retry.
+- A Firecrawl attempt with `skipped: true` and `cooldown until …`: Firecrawl is in its post-quota cooldown. Delete `<stateDir>/firecrawl-cooldown.json` or pass `--provider firecrawl` explicitly to force a retry.
 - `TAVILY_API_KEY 未配置`: explicit `--provider tavily` was requested without a Tavily key.
 - Direct Fetch returns binary/attachment errors: the URL is not a text page or is too large for the direct fallback.
 - Direct Map returns few or zero URLs: the site may rely on JavaScript, hide links, or have no public sitemap.

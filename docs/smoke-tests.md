@@ -22,10 +22,10 @@ node scripts/map.js --provider direct https://example.com --limit 5
 
 ```bash
 node scripts/fetch.js https://x.com/xai/status/2087942296721559607
-node scripts/fetch.js --provider firecrawl https://x.com/xai/status/2087942296721559607   # 约 30 credits
+node scripts/fetch.js --provider firecrawl https://x.com/xai/status/2087942296721559607   # 检查 provider_attempts 中的 credits_used
 ```
 
-期望：第一条 `diagnostics.provider` 为 `direct`，`provider_attempts[0]` 带 `x_validated: true`，不消耗 Firecrawl credits；第二条 `credits_used >= 10` 且 `diagnostics.warnings` 里有成本提示，正文含 thread。
+期望：第一条 `diagnostics.provider` 为 `direct`，`provider_attempts[0]` 带 `x_validated: true`，不消耗 Firecrawl credits；第二条正文含 thread，若 `credits_used >= 10`，`diagnostics.warnings` 里应有成本提示。
 
 ### Firecrawl 冷却
 

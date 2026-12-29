@@ -27,8 +27,8 @@ function parseValue(entry, flag, raw) {
     case "int": {
       if (raw == null || raw === "") throw new Error(`${flag} 缺少数值`);
       const min = entry.min ?? 0;
-      const parsed = Number.parseInt(raw, 10);
-      if (!Number.isFinite(parsed) || parsed < min) throw new Error(`${flag} 必须是 >= ${min} 的整数`);
+      const parsed = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < min) throw new Error(`${flag} 必须是 >= ${min} 的整数`);
       return parsed;
     }
     case "bool": {

@@ -10,7 +10,7 @@ import { directFetch, directFirstForX, validateXPostContent } from "./direct-fet
 import { directMap } from "./direct-map.js";
 import { firecrawlAuthMode, firecrawlScrape } from "./firecrawl.js";
 import { attemptFrom, skippedResult, timed } from "./provider-result.js";
-import { isXUrl, parseXPostUrl } from "./sources.js";
+import { isXUrl, normalizeSourceUrl, parseXPostUrl } from "./sources.js";
 import { tavilyExtract, tavilyMap } from "./tavily.js";
 
 function summarizeMapFailure(tried, fallback) {
@@ -22,37 +22,42 @@ function summarizeMapFailure(tried, fallback) {
 }
 
 export async function mapUrl(url, config, { provider = "auto", ...options } = {}) {
-  const tried = [];
-
   if (provider === "direct") {
     const result = await timed(directMap(url, options));
-    tried.push(attemptFrom(result));
-    return { ...result, tried };
+    return { ...result, tried: [attemptFrom(result)] };
+  }
+  if (provider !== "auto" && provider !== "tavily") {
+    return { ok: false, provider, results: [], tried: [], error: `未知 provider: ${provider}` };
   }
 
-  if (provider === "auto" || provider === "tavily") {
-    const result = await timed(tavilyMap(url, options, config));
-    // Tavily can map a site to an empty list that Direct Map reads fine from its sitemap:
-    // www.compshare.cn/docs gave 0 URLs on 2026-10-07 and 200 from Direct on 10-10. Under auto
-    // an empty list hands over like a failure.
-    const empty = result.ok && !result.results.length;
-    const handOver = empty && provider === "auto";
-    tried.push(attemptFrom({ ...result, ok: result.ok && !handOver, error: handOver ? "returned no URLs" : result.error }));
-    if (result.ok && !handOver) {
-      const warnings = empty ? ["Tavily Map returned no URLs; --provider direct reads the page's links and the site's sitemaps instead."] : [];
-      return { ...result, warnings: [...(result.warnings || []), ...warnings], tried };
-    }
-    if (provider === "tavily") return { ...result, tried };
+  const tavily = await timed(tavilyMap(url, options, config));
+  const empty = tavily.ok && !tavily.results.length;
+  if (provider === "tavily") {
+    const warnings = empty ? ["Tavily Map returned no URLs; --provider direct reads the page's links and the site's sitemaps instead."] : [];
+    return { ...tavily, warnings, tried: [attemptFrom(tavily)] };
   }
 
-  if (provider === "auto") {
-    const result = await timed(directMap(url, options));
-    tried.push(attemptFrom(result));
-    if (result.ok) return { ...result, tried };
-    return { ...result, tried, error: summarizeMapFailure(tried, result.error) };
+  // Tavily returned only the entry URL for ampcode.com; Direct found 347 URLs. A limit of
+  // one can produce the same answer even when Tavily found other pages.
+  const entry = tavily.ok && !empty && options.limit !== 1 ? normalizeSourceUrl(url) : null;
+  const beyondEntry = (candidate) => normalizeSourceUrl(candidate) !== entry;
+  const selfOnly = entry !== null && !tavily.results.some(beyondEntry);
+  if (tavily.ok && !empty && !selfOnly) return { ...tavily, tried: [attemptFrom(tavily)] };
+
+  const direct = await timed(directMap(url, options));
+  if (selfOnly && (!direct.ok || !direct.results.some(beyondEntry))) {
+    const reason = direct.ok ? "Direct Map found no additional URLs." : direct.error;
+    return {
+      ...tavily,
+      warnings: [`Tavily Map returned only the entry URL; ${reason}`],
+      tried: [attemptFrom(tavily), attemptFrom(direct, { used: false })],
+    };
   }
 
-  return { ok: false, provider, results: [], tried, error: `未知 provider: ${provider}` };
+  const handOver = tavily.ok ? { ok: false, error: empty ? "returned no URLs" : "returned only the entry URL" } : {};
+  const tried = [attemptFrom(tavily, handOver), attemptFrom(direct)];
+  if (direct.ok) return { ...direct, tried };
+  return { ...direct, tried, error: summarizeMapFailure(tried, direct.error) };
 }
 
 // auto's first Direct request only probes for a non-HTML answer; a page that stalls it should
@@ -114,6 +119,7 @@ export async function fetchUrl(url, config, { provider = "auto" } = {}) {
     }
     directFirst = result;
     tried.push(result.ok ? attemptFrom(result, { content_type: type, used: false }) : attemptFrom(result));
+    if (missingResource(result)) return done(result);
   }
 
   // Firecrawl before Tavily: fetching 60 HTML pages from the run records both ways on
@@ -174,6 +180,27 @@ function fellBack(tried) {
 /** An HTML page, by its content type or, when a server mislabels it, by its first tag. */
 function servedHtml(result) {
   return /html/i.test(result.metadata?.content_type || "") || /^\s*<(?:!doctype\s+html|html[\s>])/i.test(result.content || "");
+}
+
+// A 404 can be an access gate. Stop only for an explicit API error (npm also sends the
+// bare JSON string "Not Found") or a plain missing-file response on an artifact URL.
+function missingResource(result) {
+  const preview = result.error_preview;
+  if (result.metadata.status !== 404 || !preview) return false;
+  const type = result.metadata.content_type || "";
+  if (/^application\/(?:[\w.-]+\+)?json\s*(?:;|$)/i.test(type)) {
+    let data;
+    try {
+      data = JSON.parse(preview);
+    } catch {
+      return false; // An incomplete error preview cannot establish what the API returned.
+    }
+    const missing = (value) => typeof value === "string" && /^(?:404[: ]\s*|(?:file|package|resource) )?not[ _-]found\.?$/i.test(value.trim());
+    return missing(data) || missing(data?.error) || missing(data?.message) || missing(data?.detail);
+  }
+  if (!/^text\/plain\s*(?:;|$)/i.test(type) || !/^(?:404[: ]\s*)?not found\.?$/i.test(preview.trim())) return false;
+  const { host, pathname } = new URL(result.final_url);
+  return (host === "raw.githubusercontent.com" && /^\/[^/]+\/[^/]+\/[^/]+\/.+/.test(pathname)) || /\.(?:md|txt|json|[cm]?js|css|xml|ya?ml|csv)$/i.test(pathname);
 }
 
 async function deepseekStep(url, config, tried) {

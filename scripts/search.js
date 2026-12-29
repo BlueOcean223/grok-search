@@ -17,7 +17,7 @@ await runCommand({
   GROK_RESPONSES_MAX_TURNS
                        Optional Responses max_turns; default 3
   GROK_RESPONSES_PARALLEL_TOOL_CALLS
-                       Optional true|false; false makes Grok search one call per turn. Not sent unless set
+                       Optional true|false; false requests serial calls. Some relays ignore it
   GROK_SOURCE_CHARS    Optional source snippet size; default 400
   GROK_MAX_SOURCES     Optional cap on returned source cards; default 12
   GROK_DEADLINE_SECONDS

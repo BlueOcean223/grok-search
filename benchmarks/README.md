@@ -63,8 +63,8 @@ decisions are kept in the local-only `.agent/` notes.
 - `tool-call-cap-experiment.mjs`: one web and one X query posted straight to the Responses
   endpoint with `max_tool_calls`, `parallel_tool_calls` and `max_turns` variants
   (`--only web|x --ids a,b --repeat N`). Result: `max_tool_calls` is ignored by api.x.ai and by
-  relays; `parallel_tool_calls: false` gives one call per turn; the model matters more than
-  either knob.
+  relays; `parallel_tool_calls: false` only requests serial calls. Compare actual tool counts,
+  served models, costs and citations before assuming a setting saves money.
 - `search-budget-eval.mjs`: questions answered by a pi agent under three variants of the
   SKILL.md search budget line (`one` search, about `two`, `gap` rule with no number).
   `--set facts` has twelve current-fact questions (single fact, two-part, multi-hop, doc detail);

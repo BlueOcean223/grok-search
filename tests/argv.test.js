@@ -115,6 +115,19 @@ let result = await runNode(["scripts/fetch.js", "--provider", "bad", "https://ex
 assert.equal(result.code, 2);
 assertCommandErrorSchema(parseJson(result.stdout), "fetched_at", "ARGUMENT_ERROR");
 
+for (const flags of [
+  ["--find", ""],
+  ["--find=   "],
+  ["--context", "0"],
+  ["--find", "x", "--context", "-1"],
+  ["--find", "x", "--context", "1.5"],
+  ["--offset", "0", "--find", "x"],
+]) {
+  const invalid = await runNode(["scripts/fetch.js", "--provider", "direct", "http://127.0.0.1:1/", ...flags]);
+  assert.equal(invalid.code, 2, flags.join(" "));
+  assertCommandErrorSchema(parseJson(invalid.stdout), "fetched_at", "ARGUMENT_ERROR");
+}
+
 result = await runNode(["scripts/search.js"], { GROK_API_KEY: "secret-search-key" });
 assert.equal(result.code, 2);
 assertCommandErrorSchema(parseJson(result.stdout), "searched_at", "ARGUMENT_ERROR");
@@ -186,6 +199,125 @@ await withServer(
   }
 );
 
+// Search the full page, not its preview. A filtered first request must leave a whole page
+// for another term, the run record and an unfiltered continuation, all at one request.
+{
+  const state = await mkdtemp(path.join(tmpdir(), "grok-search-find-"));
+  const capital = "\u{10400}";
+  const lower = "\u{10428}";
+  const nearby = "\u{20000}Rate Limit!RATE LIMIT\u{20000}";
+  const suffix = `中rate limit文${"x".repeat(301)}[a.*]`;
+  const page = `İ${capital.repeat(16_000)}${nearby}${"-".repeat(350)}needle${"-".repeat(350)}${suffix}`;
+  let requests = 0;
+  try {
+    await withServer(
+      (req, res) => {
+        req.resume();
+        requests++;
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+        res.end(page);
+      },
+      async (_server, port) => {
+        const url = `http://127.0.0.1:${port}/page.txt`;
+        const fetchJson = async (...args) => {
+          const response = await runNode(["scripts/fetch.js", "--provider", "direct", url, ...args], {
+            GROK_STATE_DIR: state,
+            GROK_OUTPUT_DIR: path.join(state, "output"),
+          });
+          assert.equal(response.code, 0, response.stderr);
+          assert.ok(Buffer.byteLength(response.stdout) <= 45 * 1024);
+          return parseJson(response.stdout);
+        };
+
+        let output = await fetchJson("--find", "rate limit", "--context", "1");
+        const excerpts = `${nearby}\n\n…\n\n中rate limit文`;
+        assert.equal(output.content.match_count, 3);
+        assert.equal(output.content.chars, excerpts.length);
+        assert.ok(output.content.text.endsWith(excerpts));
+        assert.equal(output.content.original_chars, page.length);
+        assert.equal(output.content.truncated, false);
+        assert.equal(Object.hasOwn(output.content, "offset"), false);
+        assert.equal(output.diagnostics.options.find, "rate limit");
+        assert.equal(output.diagnostics.options.context, 1);
+        const fullPath = output.content.full_path;
+        assert.equal(await readFile(fullPath, "utf8"), page);
+        const record = parseJson(await readFile(output.diagnostics.run_path, "utf8"));
+        assert.equal(record.content, page);
+        assert.deepEqual(record.printed_content, { match_count: 3, chars: excerpts.length, truncated: false, full_path: fullPath });
+
+        output = await fetchJson("--find=[A.*]");
+        assert.equal(output.diagnostics.cache.hit, true);
+        assert.equal(output.content.full_path, fullPath);
+        assert.equal(output.content.match_count, 1);
+        assert.equal(output.content.chars, 305);
+        assert.ok(output.content.text.endsWith(`${"x".repeat(300)}[a.*]`));
+
+        // Keep the actual match, not just the first 100 characters of its left context.
+        output = await fetchJson("--find", "needle", "--max-chars", "100");
+        assert.ok(output.content.text.includes(`${"-".repeat(47)}needle${"-".repeat(47)}`));
+        assert.equal(output.content.chars, 100);
+        assert.equal(output.content.truncated, true);
+
+        output = await fetchJson("--find=[A.*]", "--max-chars", "100");
+        assert.ok(output.content.text.includes(`${"x".repeat(95)}[a.*]`));
+        assert.equal(output.content.chars, 100);
+        assert.equal(output.content.match_count, 1);
+        assert.equal(output.content.truncated, true);
+
+        output = await fetchJson("--find=[A.*]", "--max-chars", "5");
+        assert.ok(output.content.text.includes("[a.*]"));
+        assert.equal(output.content.chars, 5);
+        output = await fetchJson("--find=[A.*]", "--max-chars", "4");
+        assert.equal(output.content.match_count, 1);
+        assert.equal(output.content.chars, 0);
+        assert.equal(output.content.truncated, true);
+
+        // The full window fits the character limit but not the UTF-8 JSON limit.
+        output = await fetchJson("--find=[A.*]", "--context", "50000", "--max-chars", "100000");
+        assert.ok(output.content.text.includes("[a.*]"));
+        assert.doesNotMatch(output.content.text, /[\uD800-\uDFFF]/u);
+        assert.match(output.diagnostics.warnings.join("\n"), /45KB/);
+
+        output = await fetchJson("--find", "nothing here");
+        assert.equal(output.content.match_count, 0);
+        assert.equal(output.content.chars, 0);
+        assert.match(output.content.text, /No matches/);
+        assert.doesNotMatch(output.content.text, /Rate Limit|--offset/);
+        assert.equal(output.content.full_path, fullPath);
+
+        output = await fetchJson("--find", "rate limit", "--max-chars", "0");
+        assert.equal(output.content.match_count, 3);
+        assert.equal(output.content.chars, 0);
+        assert.equal(output.content.truncated, true);
+        assert.doesNotMatch(output.content.text, /--offset/);
+
+        // The character cut and JSON byte cut both preserve complete surrogate pairs.
+        output = await fetchJson("--find", lower, "--context=0", "--max-chars", "3");
+        assert.equal(output.content.match_count, 16_000);
+        assert.equal(output.content.chars, 2);
+        assert.ok(output.content.text.includes(capital));
+        assert.doesNotMatch(output.content.text, /[\uD800-\uDFFF]/u);
+
+        output = await fetchJson("--find", lower, "--context=0", "--max-chars", "100000");
+        assert.equal(output.content.match_count, 16_000);
+        assert.ok(output.content.chars > 0 && output.content.chars < 32_000);
+        assert.equal(output.content.truncated, true);
+        assert.match(output.diagnostics.warnings.join("\n"), /45KB/);
+        assert.match(output.content.text, /Excerpts cut short/);
+        assert.doesNotMatch(output.content.text, /--offset|[\uD800-\uDFFF]/u);
+
+        output = await fetchJson("--offset", String(page.length - suffix.length));
+        assert.equal(output.content.text, suffix);
+        assert.equal(output.content.full_path, fullPath);
+        assert.equal(await readFile(fullPath, "utf8"), page);
+        assert.equal(requests, 1);
+      }
+    );
+  } finally {
+    await rm(state, { recursive: true, force: true });
+  }
+}
+
 // Fetching a URL again within 15 minutes reads the cache: --offset continues a cut page and a
 // different filter of the same page costs no request. Failures are not cached; --no-cache and
 // a different provider choice go out again.
@@ -218,6 +350,12 @@ await withServer(
       // Non-HTML comes back as served, final newline included.
       assert.equal((await readFile(output.content.full_path, "utf8")).length, 15_001);
       const firstFullPath = output.content.full_path;
+
+      output = await fetchJson("--provider", "direct", "--find", "bc", "--context", "0");
+      assert.equal(output.content.match_count, 1);
+      assert.equal(output.content.chars, 2);
+      assert.ok(output.content.text.endsWith("bc"));
+      assert.equal(output.content.full_path, firstFullPath);
 
       output = await fetchJson("--provider", "direct", "--max-chars", "5000", "--offset", "5000");
       assert.equal(requests, 1);
@@ -460,6 +598,17 @@ await withServer(
     assert.equal(output.diagnostics.search_budget.used_total, 8);
     assert.equal(output.diagnostics.search_budget.used_searches, 3);
     assert.equal(output.diagnostics.search_budget.exceeded, false);
+    const limited = await runNode(["scripts/search.js", "--search-budget", "2", "mock query"], baseGrokEnv(port));
+    const { diagnostics, answer } = parseJson(limited.stdout);
+    assert.equal(answer.text, "Responses answer.");
+    assert.equal(diagnostics.search_budget.prompt_total, 2);
+    assert.equal(diagnostics.search_budget.used_searches, 3);
+    assert.equal(diagnostics.search_budget.exceeded, true);
+    assert.equal(diagnostics.search_budget.enforced, false);
+    assert.ok(diagnostics.warnings.some((line) => line.includes("3/2 searches")));
+    const invalid = await runNode(["scripts/search.js", "--search-budget=0", "mock query"], baseGrokEnv(port));
+    assert.equal(invalid.code, 2);
+    assert.match(invalid.stderr, /--search-budget/);
   }
 );
 
@@ -1013,8 +1162,37 @@ await withServer(
   }
 );
 
+// Some relays reject the same key until the account is topped up. The next CLI process
+// should skip a known denial, but a successful manual retry must restore ordinary searches.
+{
+  let requests = 0;
+  await withServer(
+    (req, res) => {
+      req.resume();
+      requests++;
+      res.writeHead(requests === 1 ? 401 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(requests === 1 ? { error: { message: "Invalid token" } } : responsesPayload()));
+    },
+    async (_server, port) => {
+      const env = baseGrokEnv(port, { GROK_STATE_DIR: path.join(testHome, "auth-state") });
+      const search = (...flags) => runNode(["scripts/search.js", ...flags, "mock query"], env);
+      const first = parseJson((await search()).stdout);
+      assertCommandErrorSchema(first, "searched_at", "GROK_AUTH_FAILED");
+      assert.equal(first.diagnostics.grok_error.code, "AUTH_FAILED");
+      const blocked = parseJson((await search()).stdout);
+      assert.equal(blocked.error.code, "GROK_AUTH_FAILED");
+      assert.equal(blocked.diagnostics.provider_attempts[0].skipped, true);
+      assert.equal(blocked.diagnostics.provider_attempts[0].requests, 0);
+      assert.equal(requests, 1);
+      assert.equal(parseJson((await search("--retry-now")).stdout).answer.text, "Responses answer.");
+      assert.equal(parseJson((await search()).stdout).answer.text, "Responses answer.");
+      assert.equal(requests, 3);
+    }
+  );
+}
+
 for (const [status, message] of [
-  [401, "invalid API key"],
+  [403, "forbidden for this model"],
   [422, "responses protocol unsupported"],
   [500, "upstream unavailable"],
 ]) {

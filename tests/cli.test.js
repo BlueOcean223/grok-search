@@ -68,6 +68,9 @@ throwsWith(() => parse(["--name", "", "q"]), /--name 缺少值/);
 throwsWith(() => parse(["--name=", "q"]), /--name 缺少值/);
 throwsWith(() => parse(["--count", "q"]), /--count 必须是 >= 1 的整数/);
 throwsWith(() => parse(["--count=0", "q"]), /--count 必须是 >= 1 的整数/);
+for (const value of ["2.5", "2s", "1e3", "9007199254740992"]) {
+  throwsWith(() => parse(["--count", value, "q"]), /--count 必须是 >= 1 的整数/);
+}
 throwsWith(() => parse(["--count"]), /--count 缺少数值/);
 throwsWith(() => parse(["--strict", "yes", "q"]), /--strict 只能是 true 或 false/);
 throwsWith(() => parse(["--domains=", "q"]), /--domains 缺少值/);

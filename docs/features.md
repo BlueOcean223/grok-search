@@ -31,7 +31,7 @@ node scripts/search.js --source x --x-from-date 2026-08-01 "query"
 node scripts/search.js --responses-x-search "query"   # 等价 --source both
 ```
 
-`web` / `x` / `both` 三档决定挂哪些工具。启用 X 时会追加一条 X 证据准则 system message（署名 handle + 日期、区分声称与证实、热度不等于真实性、约 4 次 X 检索预算），基础 prompt 仍是第一条以保持 cache 前缀稳定。详见 `responses-mode.md`。
+`web` / `x` / `both` 三档决定挂哪些工具。启用 X 时会追加一条 X 证据准则 system message（署名 handle + 日期、区分声称与证实、热度不等于真实性、从总预算中分配至多 4 次 X 检索），基础 prompt 仍是第一条以保持 cache 前缀稳定。详见 `responses-mode.md`。
 
 Grok 的来源去重后写入 `sources.items`（默认最多 12 条，`--max-sources` 可调；`sources.omitted` 标记裁剪量），每条可能包含：
 
@@ -41,6 +41,8 @@ Grok 的来源去重后写入 `sources.items`（默认最多 12 条，`--max-sou
 - `x_handle` / `x_post_id`（X 来源专有，从 URL 解析；同一条 X 帖子的 `/i/status/<id>` 与 `/<handle>/status/<id>` 按帖子 id 合并成一张卡片，handle 补到卡片上）
 
 超出上限时按 citation > opened > searched 挑选，同类按响应里的顺序，输出保持原顺序。序号标题（`"1"`、`[2]`）视为缺失，由 Grok 检索列表里的真标题替换；没有真标题时不输出 `title`。
+
+`--search-budget N` 调整提示词里的建议检索次数（默认 6，不限制账单）。服务拒绝请求时，`GROK_AUTH_FAILED` 也可能是中转余额不足。该错误和 `GROK_QUOTA_EXHAUSTED` 触发 60 秒冷却；充值后可用 `--retry-now` 立即再试。
 
 ### 已删除：Tavily / Firecrawl 补充信源
 
@@ -53,6 +55,7 @@ node scripts/fetch.js https://example.com
 node scripts/fetch.js --provider firecrawl https://example.com
 node scripts/fetch.js --provider direct https://example.com
 node scripts/fetch.js --offset 12000 https://example.com
+node scripts/fetch.js https://example.com --find "rate limit" --context 1000
 ```
 
 `auto` provider 顺序：
@@ -63,17 +66,19 @@ Direct（请求 Markdown）→ Firecrawl Scrape → Tavily Extract → 第一步
 
 Firecrawl 无 key 时走 Keyless；带 key 时自动发送 Bearer token。当前模式写入 `diagnostics.firecrawl_auth_mode`。
 
-第一步 Direct 带 `Accept: text/markdown` 请求，返回的不是 HTML 就原样采用，包括内容协商得到的 Markdown、纯文本文件（按声明的字符集解码；解码不成的交给后面的 provider）和 JSON（重新缩进）（记录里 153 个 HTML URL 有 45 个返回了 Markdown）。这一步超时 15 秒（同天对比的 60 个 HTML 页面里 Direct 最慢 6.3 秒）。HTML 页先给 Firecrawl，失败、限流或目标页状态码 ≥ 400 时再给 Tavily。Firecrawl 在前的依据是 60 页对比：人工核对后 Tavily 约 20 页缺正文（GitHub issue 页全部缺评论），Firecrawl 1 页。X 页面让 Tavily 在前，因为 Firecrawl 抓一条约 30 credits。
+第一步 Direct 带 `Accept: text/markdown` 请求，返回的不是 HTML 就原样采用，包括内容协商得到的 Markdown、纯文本文件（按声明的字符集解码；解码不成的交给后面的 provider）和 JSON（重新缩进）（记录里 153 个 HTML URL 有 45 个返回了 Markdown）。这一步超时 15 秒（同天对比的 60 个 HTML 页面里 Direct 最慢 6.3 秒）。HTML 页先给 Firecrawl，失败、限流或目标页状态码 ≥ 400 时再给 Tavily。Firecrawl 在前的依据是 60 页对比：人工核对后 Tavily 约 20 页缺正文（GitHub issue 页全部缺评论），Firecrawl 1 页。X 页面让 Tavily 在前以节约 Firecrawl 额度。Direct 明确返回静态资源或 JSON API 的「未找到」404 时直接报错，HTML 404 仍走回退链。
 
 Direct 请求失败或只拿到标题时，最后再试 DeepSeek Fetch（需 `DEEPSEEK_API_KEY`，X 跳过）。60 个真实 HTML 页面的对比里它拿到正文 32 页、Direct 42 页，另有 11 页只给登录页或标题，中位 6 秒，所以只做最后一道；`--provider deepseek` 可直接用，例如微信公众号文章。它的 Markdown 转义了全部 ASCII 标点，脚本会还原。
 
 Firecrawl 返回的目标页状态码 ≥ 400 时按失败处理，交给下一个 provider（记录在案的 7 次都是错误页）。`final_url` / `redirected` 来自 Firecrawl 的 `metadata.url` 或 Direct 的最终响应；带路径的 URL 落在站点首页时，`content.text` 开头和 warnings 里都会写明（gov.cn 用脚本把已删除的页面跳回首页，Firecrawl 跟过去后报 200）。
 
+`--find TEXT` 从完整正文中提取不区分大小写的字面量匹配片段，合并相邻或重叠的上下文。`--context N` 默认为每侧 300 个字符。`content.match_count` 是全文匹配次数，0 次不是抓取失败。查找与 `--offset` 互斥，不改变缓存和运行记录中的原文。
+
 预览默认 12000 字符。正文被截断时，`content.text` 最后一行是 `[grok-search]` 提示，给出下一段的 `--offset` 和全文路径；跳到首页、Direct 只拿到标题、X 页面未通过校验也会在 `content.text` 开头写一行 `[grok-search]`。这些提示同时保留在 `diagnostics.warnings` 里，因为 agent 常常只打印 `content.text`。
 
 同一 URL 15 分钟内再抓读本地缓存（`<stateDir>/fetch-cache/`），不请求 provider：`auto` 只复用 `auto` 的结果，显式 provider 复用该 provider 的结果；失败和回退结果（Firecrawl 或 Tavily 失败后才拿到的结果、两家都失败后用的 Direct 文本）都不缓存，`--no-cache` 强制重抓，命中时有 `diagnostics.cache`。截断提示写缓存剩余分钟数，续读复用第一次写出的全文文件；`--offset` 用在新抓取上时，开头提示偏移量可能对不上。
 
-X 原帖在 `auto` 下不论 key 都先走 Direct（校验 handle、日期、正文；只有主帖）；要 thread、ISO 时间戳、互动数时显式 `--provider firecrawl`（约 30 credits）。单次 `credits_used >= 10` 会在 warnings 中说明成本。额度耗尽后进入冷却，auto 模式跳过 Firecrawl 直到 `retry_after_seconds` 到期。
+X 原帖在 `auto` 下不论 key 都先走 Direct（校验 handle、日期、正文；只有主帖）；要 thread、ISO 时间戳、互动数时显式 `--provider firecrawl`（用量见 `provider_attempts[].credits_used`）。单次 `credits_used >= 10` 会在 warnings 中说明成本。额度耗尽后进入冷却，auto 模式跳过 Firecrawl 直到 `retry_after_seconds` 到期。
 
 `metadata` 归一为 `{ title, description, author, published_at, language, status, source_url }`；运行记录路径在 `diagnostics.run_path`。
 
@@ -93,7 +98,7 @@ Tavily Map → Direct Map
 
 两个 provider 都只返回本站、URL 路径及其下的页面（Firecrawl crawl 的默认范围）：Tavily 传 `select_paths` 和 `allow_external: false`，Direct 自己过滤。URL 指向文件（如 `/docs/index.html`）时取所在目录；页面跳到别的主机或路径时，Direct 按跳转后的地址确定范围。要整站就 map 站点根。
 
-Tavily Map 返回空列表时 `auto` 也交给 Direct Map；显式 `--provider tavily` 原样返回并写 warning。Direct Map 取请求页面的链接和站点 sitemap（robots.txt 声明的、`/sitemap.xml`、`<路径>/sitemap.xml`，索引展开）。2026-10-10 map www.compshare.cn/docs 时，旧做法返回整站 sitemap 的前 200 个，179 个在 /images、4 个在 /docs；现在返回 /docs 下的 5 个，并提示另有 888 个站内 URL 被排除。
+Tavily Map 返回空列表，或 `--limit > 1` 却只回显入口时，`auto` 会尝试 Direct Map。若 Direct 找不到新链接，保留原入口并给出提示。显式 `--provider tavily` 不切换服务。Direct Map 取请求页面的链接和站点 sitemap（robots.txt 声明的、`/sitemap.xml`、`<路径>/sitemap.xml`，索引展开）。2026-10-10 map www.compshare.cn/docs 时，旧做法返回整站 sitemap 的前 200 个，179 个在 /images、4 个在 /docs；现在返回 /docs 下的 5 个，并提示另有 888 个站内 URL 被排除。
 
 ## 核心配置
 

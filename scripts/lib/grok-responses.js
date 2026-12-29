@@ -35,10 +35,14 @@ function queryPrompt(query, instructions) {
   return textField(instructions) ? `\n# Search query\n${query}` : query;
 }
 
+function xBudget(options) {
+  return usesXSearch(options.searchSource) ? Math.min(SEARCH_BUDGET_X, options.searchBudget ?? SEARCH_BUDGET_TOTAL) : 0;
+}
+
 function inputMessages(query, options) {
-  const messages = [{ role: "system", content: searchPrompt }];
-  // Appended rather than merged so the base prompt remains a stable cache prefix.
-  if (usesXSearch(options.searchSource)) messages.push({ role: "system", content: xSearchPrompt });
+  const messages = [{ role: "system", content: searchPrompt(options.searchBudget) }];
+  const xLimit = xBudget(options);
+  if (xLimit) messages.push({ role: "system", content: xSearchPrompt(xLimit) });
   messages.push({
     role: "user",
     content:
@@ -165,14 +169,15 @@ function isSourceListing(annotation) {
   return !title || title === urlFromObject(annotation);
 }
 
-// xAI's markup for rendering a citation sometimes leaks into the answer text, either between
-// private-use delimiters ("\ue200render_inline_citation speecheo_citation_id="10"\ue201",
-// grok-4.6, 2026-10-08) or bare after a link (` show render_inline_citation with
-// citation_id="2"`, grok-4.6-build, 2026-09-17). Neither carries anything for a reader.
+// xAI sometimes emits renderer instructions instead of inline citations. Keep the actual
+// links: the source cards are extracted from the cleaned answer.
 const RENDER_MARKUP =
-  /[ \t]*(?:\ue200[^\ue200\ue201]*\ue201|\bshow render_inline_citation with citation_id="\d+"|\brender_inline_citation (?:\w+_)?citation_id="\d+")/g;
+  /[ \t]*(?:\ue200[^\ue200\ue201]*\ue201|\bshow render_inline_citation with citation_id="\d+"|\brender_inline_citation (?:\w+_)?citation_id="\d+"|\{render_inline_citation:citation_id=\d+\})/g;
 
 function stripRenderMarkup(text) {
+  // A bare {#} can be ordinary text. Only treat line-end placeholders as citations when
+  // this reply also has the relay's characteristic URL + empty marker.
+  if (text.includes("{#}") && /https?:\/\/\S+[ \t]+\{#\}$/m.test(text)) text = text.replace(/[ \t]+\{#\}$/gm, "");
   return text.replace(RENDER_MARKUP, "").trim();
 }
 
@@ -606,7 +611,7 @@ function summarizeToolCalls(toolCalls, total, counts) {
 const PAGE_ACTIONS = new Set(["open_page", "find_in_page", "thread_fetch"]);
 
 /**
- * The prompts ask for about SEARCH_BUDGET_TOTAL searches (SEARCH_BUDGET_X of them on X).
+ * The caller can change the prompt budget, with X searches sharing the overall allowance.
  * That is advice, not a cap: max_turns bounds agentic turns and a turn can hold several
  * calls, so `enforced` stays false until a provider-side limit is wired in.
  *
@@ -615,10 +620,11 @@ const PAGE_ACTIONS = new Set(["open_page", "find_in_page", "thread_fetch"]);
  * not show count as searches, since nothing says what they were. Counting page reads had
  * marked 47 of 199 runs (2026-09-14 to 10-10) as over budget when their searches were not.
  */
-function searchBudget(searchSource, diagnostics, toolCalls) {
+function searchBudget(options, diagnostics, toolCalls) {
   const usedWeb = diagnostics.responses_web_search_calls ?? 0;
   const usedX = diagnostics.responses_x_search_calls ?? 0;
-  const promptX = usesXSearch(searchSource) ? SEARCH_BUDGET_X : 0;
+  const promptTotal = options.searchBudget ?? SEARCH_BUDGET_TOTAL;
+  const promptX = xBudget(options);
   const completed = toolCalls.filter((call) => !call.status || call.status === "completed");
   const isX = (call) => String(call.tool || "").includes("x_search");
   const searchesIn = (calls, billed) =>
@@ -626,14 +632,14 @@ function searchBudget(searchSource, diagnostics, toolCalls) {
   const xSearches = searchesIn(completed.filter(isX), usedX);
   const searches = searchesIn(completed.filter((call) => !isX(call)), usedWeb) + xSearches;
   return {
-    prompt_total: SEARCH_BUDGET_TOTAL,
+    prompt_total: promptTotal,
     prompt_x: promptX,
     used_web: usedWeb,
     used_x: usedX,
     used_total: usedWeb + usedX,
     used_searches: searches,
     used_x_searches: xSearches,
-    exceeded: searches > SEARCH_BUDGET_TOTAL || xSearches > promptX,
+    exceeded: searches > promptTotal || xSearches > promptX,
     enforced: false,
   };
 }
@@ -679,8 +685,12 @@ export function grokSearchResult(data, options, config, { requests = 1 } = {}) {
   const diagnostics = {
     ...rest,
     responses_tool_calls: summarizeToolCalls(toolCalls, total, counts),
-    search_budget: searchBudget(options.searchSource, rest, toolCalls),
+    search_budget: searchBudget(options, rest, toolCalls),
   };
+  const budget = diagnostics.search_budget;
+  if (options.searchBudget != null && budget.exceeded) {
+    warnings.push(`Advisory search budget exceeded: ${budget.used_searches}/${budget.prompt_total} searches, ${budget.used_x_searches}/${budget.prompt_x} on X. The provider controls tool calls.`);
+  }
   if (!parsed.text.trim()) {
     const error = new Error("Grok Responses 返回空内容");
     error.code = "GROK_RESPONSES_EMPTY";

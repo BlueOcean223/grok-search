@@ -439,7 +439,7 @@ async function grokAnswer(c) {
 async function deepseekAnswer(c) {
   const res = await deepseek(
     "/responses",
-    { model: "deepseek-v4-pro", instructions: searchPrompt, input: c.q, tools: [{ type: "web_search" }], reasoning: { effort: "low" } },
+    { model: "deepseek-v4-pro", instructions: searchPrompt(), input: c.q, tools: [{ type: "web_search" }], reasoning: { effort: "low" } },
     300_000
   );
   const output = res.data?.output || [];

@@ -204,13 +204,14 @@ export function stdoutBytes(value) {
 
 /**
  * Set `holder[key]` to `compose(text)` and, when `output` then prints over `budget` bytes, shrink
- * `text` from the end until it fits. `compose` adds what must survive the cut (notices) and is
+ * `text` until it fits. `cut(chars)` selects up to `chars` characters (default: a prefix).
+ * `compose` adds what must survive the cut (notices) and is
  * called again after `onCut`, which runs once before shrinking to record where the full text lives
  * (it may write a file and add a warning). Nothing is cut when `output` already fits, or when it
  * would not fit even with an empty text: cutting would then lose text without saving the rest.
  * Returns the part of `text` kept, or null when nothing was cut.
  */
-export async function fitTextToStdoutBudget(output, holder, key, onCut, { budget = STDOUT_BUDGET_BYTES, compose = (text) => text } = {}) {
+export async function fitTextToStdoutBudget(output, holder, key, onCut, { budget = STDOUT_BUDGET_BYTES, compose = (text) => text, cut } = {}) {
   const original = String(holder[key] ?? "");
   holder[key] = compose(original);
   if (stdoutBytes(output) <= budget) return null;
@@ -220,7 +221,7 @@ export async function fitTextToStdoutBudget(output, holder, key, onCut, { budget
   if (!fitsEmpty) return null;
 
   await onCut();
-  const cut = (chars) => original.slice(0, chars).trimEnd();
+  cut ??= (chars) => original.slice(0, chars).trimEnd();
   let fits = 0;
   let overflows = original.length;
   while (overflows - fits > 1) {

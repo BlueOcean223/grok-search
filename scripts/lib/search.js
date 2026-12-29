@@ -12,6 +12,7 @@ import {
   usesWebSearch,
   usesXSearch,
 } from "./config.js";
+import { clearGrokCooldown, readGrokCooldown, recordGrokCooldown } from "./cooldown.js";
 import { searchGrokResponses } from "./grok-responses.js";
 import { emitText, runRecordBase, runRecordPath, STDOUT_BUDGET_BYTES, writeRunRecord } from "./output.js";
 import { attemptFrom } from "./provider-result.js";
@@ -22,6 +23,14 @@ export const DEFAULT_MAX_CHARS = 30000;
 
 /** The Search command's flags; see parseArgv in cli.js for the entry shape. */
 export const SEARCH_OPTIONS = {
+  searchBudget: {
+    flag: "--search-budget",
+    type: "int",
+    min: 1,
+    value: "N",
+    group: "Cost",
+    help: "Advisory search count in the prompt (default 6); not a billing cap",
+  },
   responsesParallelToolCalls: {
     flag: "--responses-parallel-tool-calls",
     type: "bool",
@@ -84,6 +93,12 @@ export const SEARCH_OPTIONS = {
     group: "Search sources",
     help: "Comma-separated X handles to leave out (max 20); implies X search",
   },
+  retryNow: {
+    flag: "--retry-now",
+    type: "flag",
+    group: "Grok request",
+    help: "Bypass the 60s auth/quota cooldown after fixing access or topping up;\ndoes not add retries",
+  },
   model: { flag: "--model", type: "string", value: "MODEL", group: "Grok request", config: "grokModel", help: "Model to ask; default from config (grok-4.3)" },
   platform: { flag: "--platform", type: "string", value: "NAME", group: "Grok request", help: "Platform to focus the search on; added to the prompt" },
   responsesMaxTurns: {
@@ -93,7 +108,7 @@ export const SEARCH_OPTIONS = {
     value: "N",
     group: "Grok request",
     config: "responsesMaxTurns",
-    help: "Responses max_turns (default 3); a hard cap on X search only",
+    help: "Responses max_turns (default 3); relays may ignore it",
   },
   responsesReasoningEffort: {
     flag: "--responses-reasoning-effort",
@@ -145,7 +160,15 @@ export const SEARCH_OPTIONS = {
     group: "Output",
     help: "Characters of the answer to print (default 30000); the rest goes to answer.full_path",
   },
-  deadline: { flag: "--deadline", type: "int", min: 0, value: "SECONDS", group: "Output", config: "deadlineSeconds", help: "Whole-command deadline (default 240; 0 disables)" },
+  deadline: {
+    flag: "--deadline",
+    type: "int",
+    min: 0,
+    value: "SECONDS",
+    group: "Output",
+    config: "deadlineSeconds",
+    help: "Whole-command deadline (0 disables). Keep the 240s default or allow\nat least 120s when possible",
+  },
 };
 
 export const SEARCH_POSITIONAL = { name: "query", rest: true, required: "缺少 query" };
@@ -155,9 +178,15 @@ export function finishSearchArgs(args) {
   if (args.xFromDate && args.xToDate && args.xFromDate > args.xToDate) throw new Error("--x-from-date 不能晚于 --x-to-date");
 }
 
-const QUOTA_CODE_PATTERN = /insufficient[_-]?quota|quota[_-]?exhausted|credits?[_-]?exhausted|insufficient[_-]?credits?|payment[_-]?required/i;
-const QUOTA_MESSAGE_PATTERN = /quota|credits?|balance|billing|insufficient|额度|余额|计费/i;
+const QUOTA_CODE_PATTERN = /^(?:credits?|quota)$|insufficient[ _-]?(?:quota|credits?|balance|funds)|(?:quota|credits?|balance)[ _-]?(?:exhausted|exceeded)|payment[ _-]?required|(?:余额|额度)不足/i;
+const QUOTA_MESSAGE_PATTERN = /quota|credits?|balance\b|billing|funds|payment required|额度|余额|计费|欠费/i;
 const GROK_FAILURE_LABELS = {
+  auth: {
+    code: "AUTH_FAILED",
+    errorCode: "GROK_AUTH_FAILED",
+    label: "请求被拒（请检查中转账户余额和状态，以及 GROK_API_KEY 和 GROK_API_URL）",
+    warning: "Check the relay account and balance as well as GROK_API_KEY and GROK_API_URL. HTTP 401 alone does not prove the key was revoked.",
+  },
   quota: { code: "QUOTA_EXHAUSTED", errorCode: "GROK_QUOTA_EXHAUSTED", label: "额度已耗尽", warning: "Grok Responses quota was exhausted." },
   rate_limit: { code: "RATE_LIMITED", errorCode: "GROK_RATE_LIMITED", label: "触发限流", warning: "Grok Responses was rate limited." },
 };
@@ -328,6 +357,7 @@ function resolveSearchOptions(args, config) {
   // beside the flags, since for them a command-line value means more than a configured one.
   return {
     model: args.model,
+    searchBudget: args.searchBudget ?? undefined,
     maxTurns: args.responsesMaxTurns,
     reasoningEffort: args.responsesReasoningEffort,
     parallelToolCalls: args.responsesParallelToolCalls ?? null,
@@ -418,33 +448,33 @@ async function grokChannel(args, config, searchOptions, searchGrok) {
   };
 }
 
-/**
- * Two Grok failures get an error code of their own: an exhausted quota (nothing will change
- * until someone pays) and a rate limit that survived the retries. They must be reported as what
- * they are; calling a transient 429 "quota exhausted" sends the user to check billing for nothing.
- */
+// Some relays answer an empty balance with 401, even "Invalid token". Prefer explicit quota
+// signals, but don't treat a plain 429 or a model-specific permission denial as an account block.
 function classifyGrokFailure(error) {
-  if (error?.status === 402) return "quota";
-  const codeText = [error?.code, error?.upstreamCode, error?.details?.code].filter(Boolean).join(" ");
-  if (QUOTA_CODE_PATTERN.test(codeText)) return "quota";
-  if (error?.status !== 429) return null;
-  return QUOTA_MESSAGE_PATTERN.test(String(error?.message || "")) ? "quota" : "rate_limit";
+  if (error.status === 402) return "quota";
+  if (QUOTA_CODE_PATTERN.test(error.code) || QUOTA_CODE_PATTERN.test(error.upstreamCode) || QUOTA_CODE_PATTERN.test(error.details?.code)) return "quota";
+  const message = error.upstreamMessage || error.message;
+  if (error.status === 403 && QUOTA_CODE_PATTERN.test(message)) return "quota";
+  if (error.status !== 401 && error.status !== 429) return null;
+  if (QUOTA_MESSAGE_PATTERN.test(message)) return "quota";
+  return error.status === 401 ? "auth" : "rate_limit";
 }
 
-function grokFailureAttempt(config, error) {
-  return attemptFrom({ provider: `grok-responses:${config.apiProvider}`, ok: false, error: error.message, requests: error.requests }, { count: 0 });
+function grokFailureAttempt(config, { message, requests, skipped }) {
+  return attemptFrom({ provider: `grok-responses:${config.apiProvider}`, ok: false, error: message, requests, skipped }, { count: 0 });
 }
 
-function failureDiagnostics(config, searchOptions, error, { failure = null } = {}) {
+function failureDiagnostics(config, searchOptions, error, failure, cooldownUntil) {
   const labels = failure ? GROK_FAILURE_LABELS[failure] : null;
-  const warning = labels ? labels.warning : `Responses search failed: ${error.message}`;
+  let warning = labels ? labels.warning : `Responses search failed: ${error.message}`;
+  if (cooldownUntil && !error.skipped) warning += ` Cooldown until ${cooldownUntil}; use --retry-now after restoring access.`;
   // An empty answer still has usage, cost and a served model on it; only its warnings are
   // merged into ours below.
   const { warnings: _errorWarnings, ...measured } = error?.diagnostics || {};
   return {
     grok_endpoint: "responses",
     ...measured,
-    ...(labels ? { grok_error: { code: labels.code, message: error.message } } : {}),
+    ...(labels ? { grok_error: { code: labels.code, message: error.message, ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}) } } : {}),
     warnings: [warning, ...(error?.diagnostics?.warnings || [])],
     provider_attempts: [grokFailureAttempt(config, error)],
     options: {
@@ -455,8 +485,7 @@ function failureDiagnostics(config, searchOptions, error, { failure = null } = {
 }
 
 /** The Grok failure as the error the command reports, with what the call measured. */
-function grokFailure(config, searchOptions, error) {
-  const failure = classifyGrokFailure(error);
+function grokFailure(config, searchOptions, error, failure, cooldownUntil) {
   if (!failure) {
     error.diagnostics = failureDiagnostics(config, searchOptions, error);
     return error;
@@ -464,7 +493,8 @@ function grokFailure(config, searchOptions, error) {
   const labels = GROK_FAILURE_LABELS[failure];
   const reported = new Error(`Grok Responses ${labels.label}: ${error.message}`);
   reported.code = labels.errorCode;
-  reported.diagnostics = failureDiagnostics(config, searchOptions, error, { failure });
+  reported.requests = error.requests;
+  reported.diagnostics = failureDiagnostics(config, searchOptions, error, failure, cooldownUntil);
   return reported;
 }
 
@@ -486,12 +516,26 @@ export async function runSearch(args, config, adapters = {}) {
   const sourceChars = args.sourceChars;
   const maxSources = args.maxSources;
 
+  const cooldown = args.retryNow ? null : await readGrokCooldown(config);
+  if (cooldown) {
+    const message = `Search skipped: cooldown until ${cooldown.until}. After fixing access or topping up, use --retry-now.`;
+    throw grokFailure(config, searchOptions, { message, skipped: true, requests: 0 }, cooldown.failure, cooldown.until);
+  }
+
   let grok;
   try {
     grok = await grokChannel(args, config, searchOptions, searchGrok);
   } catch (error) {
-    throw grokFailure(config, searchOptions, error);
+    const failure = classifyGrokFailure(error);
+    if (failure === "auth" || failure === "quota") {
+      const until = await recordGrokCooldown(config, failure);
+      // Keep the status and actual request count, not the relay's possibly sensitive rejection body.
+      const message = error.status ? `HTTP ${error.status}` : GROK_FAILURE_LABELS[failure].warning;
+      throw grokFailure(config, searchOptions, { message, requests: error.requests }, failure, until);
+    }
+    throw grokFailure(config, searchOptions, error, failure);
   }
+  if (args.retryNow) await clearGrokCooldown(config);
 
   const warnings = [...searchSourceWarnings(searchOptions, config), ...grok.warnings];
   const selected = selectSources(grok.sources, { maxSources });

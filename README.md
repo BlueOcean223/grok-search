@@ -162,9 +162,9 @@ Node 原生 `fetch` 默认不会可靠读取终端代理变量。本项目会在
 | `GROK_API_KEY` | `apiKey` | search 必需 | `search.js` | `GROK_API_URL` 对应的 API key。 |
 | `GROK_API_PROVIDER` | `apiProvider` | 否 | `search.js` | 选择 Responses tool 请求格式，而不是额外的搜索源；可选 `xai`、`openrouter` 或 `openai-compatible`。未配置时按 URL 推断。 |
 | `GROK_MODEL` | `model` | 否 | `search.js` | 默认 `grok-4.3`。不建议用 `grok-4.6`：它约六分之一的 web 搜索会在第一个行内引用处停止输出，回答只剩开头（2026-10-10 官方与中转都复现），`grok-4.7` 没有这个问题。 |
-| `GROK_RESPONSES_MAX_TURNS` | `responsesMaxTurns` | 否 | Responses | 默认 `3`，控制 Responses agentic turn 上限；只对 X 搜索是硬上限，web 搜索不受它约束。 |
+| `GROK_RESPONSES_MAX_TURNS` | `responsesMaxTurns` | 否 | Responses | 默认 `3`，请求限制工具调用轮数；一轮可有多次调用，不是费用上限。 |
 | `GROK_RESPONSES_REASONING_EFFORT` | `responsesReasoningEffort` | 否 | Responses | 默认 `low`。 |
-| `GROK_RESPONSES_PARALLEL_TOOL_CALLS` | `responsesParallelToolCalls` | 否 | Responses | `true` / `false`；默认不发送。`false` 让 Grok 每个 turn 只做一次服务端工具调用，官方 `api.x.ai` 与透传的中转都回显 `false`，X 搜索被压到每 turn 一次、`max_turns` 成为硬上限（2026-09-08 实测：grok-4.5 经中转 7–14 次降到 3 次、费用约三分之一；grok-4.6 无论官方还是中转自然只 3–4 次，降到 3 次费用持平，`responses_tool_calls.total` 超过 6 再加）；不透传的中转会回显 `true`。`max_tool_calls` 官方与中转都不生效，未接入。命令行 `--responses-parallel-tool-calls false`。 |
+| `GROK_RESPONSES_PARALLEL_TOOL_CALLS` | `responsesParallelToolCalls` | 否 | Responses | `true` / `false`；默认不发送。`--responses-parallel-tool-calls false` 请求串行调用，中转未必支持；请核对 `diagnostics.responses_tool_calls.total`。 |
 | `GROK_RESPONSES_ALLOWED_DOMAINS` | `responsesAllowedDomains` | 否 | Responses | 逗号分隔 domain allow-list，最多 5 个；与 excluded 互斥。 |
 | `GROK_RESPONSES_EXCLUDED_DOMAINS` | `responsesExcludedDomains` | 否 | Responses | 逗号分隔 domain deny-list，最多 5 个；与 allowed 互斥。 |
 | `GROK_SEARCH_SOURCE` | `searchSource` | 否 | Responses | 默认检索源：`web`、`x` 或 `both`。默认 `web`。 |
@@ -224,8 +224,11 @@ node scripts/search.js --max-sources 8 "query"
 node scripts/search.js --deadline 120 "query"
 node scripts/search.js --full-sources "debug provider raw"
 node scripts/search.js --responses-openrouter-engine exa "strict web-only query"
-node scripts/search.js --source x --responses-parallel-tool-calls false "query"   # 每 turn 一次工具调用，省费用
+node scripts/search.js --source x --responses-parallel-tool-calls false "query"
+node scripts/search.js --search-budget 2 "MCP 的 readOnlyHint 默认值是什么？请引用官方规范。"
 ```
+
+`--search-budget N` 在提示词中指定建议检索次数（正整数，默认 6），X 从中分配至多 4 次。超出显式预算时仍返回答案并写 warning。它不限制实际扣费，打开页面也可能计费。一般保留 240 秒的搜索时限；需要缩短时建议留出至少 120 秒，客户端超时不一定停止上游计费。
 
 query 只发给 Grok，直接写成要问的问题，把要的字段一起写进去。2026-10-19 同一批题对照（`benchmarks/supplement-compare.mjs`）：整句问题和"短关键词 + `--instructions`"在 13 道时效题上都全对，6 道调研题互有胜负，整句略省一点费用。
 
@@ -279,7 +282,7 @@ X citation 只返回裸 URL、且 `title` 是 inline citation 序号，因此 so
 
 2026-10-19 之前，Tavily Search 和 Firecrawl Search 会用同一个 query 和 Grok 并行检索，结果作为额外来源卡片附在后面。那天删掉了：一个月的真实会话里（245 次搜索），agent 只用到其中 10 个只来自它们的网址；Grok 出错时它们从没顶上过；它们每月还要用掉约 470 Firecrawl credits，而 fetch 正需要这些额度。数据和过程见 `benchmarks/search-extra-compare.mjs`、`benchmarks/supplement-compare.mjs`。`--extra` / `--no-extra` 随之移除，传入会报未知参数。
 
-Grok 失败一律报错。402、额度类错误码、正文提到 quota / credits / billing 的 429 报 `GROK_QUOTA_EXHAUSTED`（`diagnostics.grok_error.code` 为 `QUOTA_EXHAUSTED`）；重试后仍然 429 的普通限流报 `GROK_RATE_LIMITED`（`RATE_LIMITED`）；其他错误保留上游信息。
+中转返回的 401 `Invalid token` 也可能是余额不足，不代表 key 一定失效。`GROK_AUTH_FAILED` 和 `GROK_QUOTA_EXHAUSTED` 会暂停同一端点、同一 key 的搜索 60 秒，截止时间见 `diagnostics.grok_error.cooldown_until`。换 key 立即生效；充值后用 `node scripts/search.js --retry-now "原问题"` 主动尝试一次，成功即解除冷却。Fetch 和 Map 不受影响。
 
 Firecrawl Keyless 提供每月 1,000 credits，并受按 IP 的每日限额约束。配置 `FIRECRAWL_API_KEY` 不会增加免费计划的月度 credits，但能获得更高限流、独立账户额度和更多 API 能力。
 
@@ -302,6 +305,8 @@ fetch 默认只返回 12,000 字符 preview（`--max-chars` 调整）。正文�
 node scripts/fetch.js --offset 12000 https://example.com
 ```
 
+在长文档中定位某句话，用 `node scripts/fetch.js https://example.com --find "rate limit" --context 1000`。`--find` 在完整正文中按字面量查找，不区分大小写；`--context` 指每侧保留的字符数（默认 300，可为 0），相邻或重叠片段会合并。`content.match_count` 为全文命中次数，没找到时返回 0 和提示。不能与 `--offset` 同用。`--max-chars` 和 45KB 限制应用于摘录，缓存、运行记录及 `full_path` 仍保存原文。
+
 同一个 URL 在 15 分钟内再抓，直接读本地缓存（`<stateDir>/fetch-cache/`），不再请求 provider，参照 Claude Code WebFetch 的 15 分钟缓存。`auto` 只复用之前 `auto` 抓到的结果；显式指定 provider 时，复用该 provider 产出的结果，所以换 provider 重抓仍会真的去请求新的 provider。命中时 `diagnostics.cache` 为 `{ hit, fetched_at, age_seconds }`，`provider_attempts` 为空。失败的结果不缓存，回退得到的结果也不缓存（Firecrawl 或 Tavily 失败之后才拿到的结果，以及两家都失败后用的 Direct 文本），因为失败可能下一次就恢复了；`--no-cache` 强制重抓。截断提示里写的是缓存还剩几分钟，续读时复用第一次写出的全文文件。`--offset` 用在一次新抓取上时（缓存已过期，或用了 `--no-cache`），正文开头会提示这个偏移量可能和之前那份文本对不上。依据：截至 2026-10-09 的会话里，各会话抓过的 109 个 URL 中有 12 个在约三分钟内又被抓了一次，原因是 agent 用不同的脚本过滤同一页，或者想看 preview 之后的内容。
 
 会改变正文读法的提示也写进 `content.text` 开头：跳到站点首页、Direct 只拿到标题、X 页面未通过校验就原样返回。这些提示同时保留在 `diagnostics.warnings` 里。原因是 agent 常常只打印 `content.text`：截至 2026-10-09，Claude Code 里约 105 次调用只打印过 1 次 `diagnostics.warnings`。
@@ -313,6 +318,8 @@ Direct（请求 Markdown）-> Firecrawl Scrape -> Tavily Extract -> 第一步拿
 ```
 
 第一步 Direct 用 `Accept: text/markdown, text/html;q=0.9, */*;q=0.8` 请求页面，返回的不是 HTML 就原样采用（按响应声明的字符集解码，JSON 重新缩进；没声明字符集、又解码不成 UTF-8 的文本交给后面的 provider）。支持内容协商的站点会直接给出不带导航的 Markdown，例如 code.claude.com、platform.openai.com，以及接入 Cloudflare Markdown for Agents 的站点。纯文本文件、JSON 接口也在这一步拿到。2026-10-10 用记录里的 153 个 HTML URL 试过，45 个返回了 Markdown。这一步只是探测，超时 15 秒（同一天对比的 60 个 HTML 页面里，Direct 最慢 6.3 秒），卡住的站点不会拖住后面的 provider。
+
+`auto` 遇到明确的静态文件或 API 资源 404 会直接报错，不再逐个请求付费提取服务。普通网页的 404 仍会回退。可显式指定 `--provider` 改用其他服务。
 
 返回 HTML 的页面交给 Firecrawl。它出错、目标页状态码 ≥ 400、内容为空或被限流（429）时，再交给 Tavily。两家都失败时，用第一步已经拿到的 Direct 文本，不再重复请求。
 
@@ -330,7 +337,7 @@ Firecrawl 会把目标页的状态码一并返回：状态码 ≥ 400 的页面�
 
 Firecrawl Scrape 无 key 时会使用 Keyless；配置 `FIRECRAWL_API_KEY` 后会自动发送 Bearer token。当前认证模式写入 `diagnostics.firecrawl_auth_mode`。
 
-X 原帖（`x.com/<handle>/status/<id>`）在 `--provider auto` 下不论是否配置 key 都先走 Direct，校验页面含 `@handle`、日期与非登录页正文才算成功（只有主帖）；校验不过再依次走 Tavily、Firecrawl（X 页面让 Tavily 在前，因为 Firecrawl 抓一条约 30 credits），都不可用时按原样返回 Direct 内容并写 warning。这样定的依据是 2026-09-08 的对照：Tavily 快且免费但三条里一条不带日期、另有一次超时；Firecrawl 每条约 30 credits、10 秒以上，换来 ISO 时间戳、互动数和 thread。需要 thread 时显式 `--provider firecrawl`。任何一次 `credits_used >= 10` 都会在 `diagnostics.warnings` 里说明成本。
+X 原帖（`x.com/<handle>/status/<id>`）在 `--provider auto` 下不论是否配置 key 都先走 Direct，校验页面含 `@handle`、日期与非登录页正文才算成功（只有主帖）；校验不过再依次走 Tavily、Firecrawl（X 页面让 Tavily 在前，以节约 Firecrawl 额度，实际消耗见 `provider_attempts[].credits_used`），都不可用时按原样返回 Direct 内容并写 warning。这样定的依据是 2026-09-08 的对照：Tavily 快且免费但三条里一条不带日期、另有一次超时；Firecrawl 每条约 30 credits、10 秒以上，换来 ISO 时间戳、互动数和 thread。需要 thread 时显式 `--provider firecrawl`。任何一次 `credits_used >= 10` 都会在 `diagnostics.warnings` 里说明成本。
 
 X 会把 `/<任意handle>/status/<id>` 重定向到真实 handle，校验按重定向后的 URL 进行。
 
@@ -352,7 +359,7 @@ Tavily Map -> Direct Map
 
 两个 provider 都只返回本站、URL 路径及其下的页面，与 Firecrawl crawl 的默认范围一致；要整站就 map 站点根。Tavily 为此传 `select_paths`（如 `^/docs(/.*)?$`）和 `allow_external: false`：2026-09-28 map docs.fiat24.com/user 返回的 20 个里，4 个在 /products、/legal 下，2 个在 gitbook.com；10-10 加上这两个参数后返回 /user 下的 14 个。URL 指向文件时（如 `/docs/index.html`）取它所在的目录。
 
-没有 `TAVILY_API_KEY` 时，Tavily Map 不可用，`map.js` 会 fallback 到 Direct Map；Tavily Map 返回空列表时也一样（显式 `--provider tavily` 时原样返回空列表并写 warning）。Direct Map 先取请求页面上的链接，再读站点 sitemap（robots.txt 声明的、`/sitemap.xml`，URL 带路径时加上 `<路径>/sitemap.xml`；sitemap 索引会展开，最多读 10 个文件）。按上述范围过滤后，被排除的数量写进 warning。请求的页面跳到别的主机或路径时（如 example.com 跳到 www.example.com），按跳转后的地址确定范围，并写 warning。它会忽略 `--instructions`，且只支持 `--max-depth 1`。
+`auto` 在 Tavily 不可用、返回空列表，或 `--limit` 大于 1 却只返回入口 URL 时，尝试 Direct Map。如果 Direct 没有找到新链接，会保留 Tavily 的入口并提示。显式 `--provider tavily` 不切换服务。Direct Map 先取请求页面上的链接，再读站点 sitemap（robots.txt 声明的、`/sitemap.xml`，URL 带路径时加上 `<路径>/sitemap.xml`；sitemap 索引会展开，最多读 10 个文件）。按上述范围过滤后，被排除的数量写进 warning。请求的页面跳到别的主机或路径时（如 example.com 跳到 www.example.com），按跳转后的地址确定范围，并写 warning。它会忽略 `--instructions`，且只支持 `--max-depth 1`。
 
 `--timeout`（默认 150 秒）是交给 Tavily Map 的远端 crawl 预算；Direct Map 自己抓 robots.txt、sitemap 和页面时每个请求用独立的 `--direct-timeout`（默认 30 秒），一个卡住的请求不会吃掉整条命令的 deadline。两个值都记录在 `diagnostics.options`。
 
@@ -400,9 +407,10 @@ node scripts/search.js "What changed in the latest Node.js LTS?"
 
 - `GROK_API_URL 未配置`：使用 `search.js` 前需要设置 `GROK_API_URL`。
 - `GROK_API_KEY 未配置`：使用 `search.js` 前需要设置 `GROK_API_KEY`。
-- `GROK_QUOTA_EXHAUSTED`：Grok 额度耗尽（402、额度类错误码、正文提到额度的 429）。
+- `GROK_AUTH_FAILED`：服务拒绝访问（401）；检查中转余额、账户状态、端点和 key。
+- `GROK_QUOTA_EXHAUSTED`：402、额度类错误码或明确提示额度不足的 401/429。
 - `GROK_RATE_LIMITED`：Grok 重试后仍返回普通 429 限流（非额度信号）。
-- provider attempt 出现 `skipped: true` 与 `cooldown until …`：Firecrawl 额度耗尽后的冷却期，删除 `<stateDir>/firecrawl-cooldown.json` 或显式 `--provider firecrawl` 可强制再试。
+- Firecrawl 的 provider attempt 出现 `skipped: true` 与 `cooldown until …`：Firecrawl 额度耗尽后的冷却期，删除 `<stateDir>/firecrawl-cooldown.json` 或显式 `--provider firecrawl` 可强制再试。
 - `TAVILY_API_KEY 未配置`：显式请求了 `--provider tavily`，但没有配置 Tavily key。
 - Direct Fetch 返回二进制 / 附件错误：目标 URL 不是文本页面，或对 direct fallback 来说太大。
 - Direct Map 返回很少或 0 个 URL：站点可能依赖 JavaScript、隐藏链接，或没有公开 sitemap。

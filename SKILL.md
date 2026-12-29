@@ -21,9 +21,11 @@ Run the fewest commands that answer the question; run independent sub-questions 
 ```bash
 node {baseDir}/scripts/search.js "the question, with what to return"
 node {baseDir}/scripts/search.js --instructions "format, language, what to leave out" "the question"
+node {baseDir}/scripts/search.js --search-budget 2 "one fact to verify against an official source"
 node {baseDir}/scripts/search.js --responses-allowed-domains github.com "the question"
 node {baseDir}/scripts/search.js --source x --x-from-date 2026-07-01 "what people say about ..."
 node {baseDir}/scripts/fetch.js https://example.com        # a cut page ends with the --offset to continue from
+node {baseDir}/scripts/fetch.js https://example.com --find "rate limit" --context 1000
 node {baseDir}/scripts/map.js https://docs.example.com --limit 20
 ```
 
@@ -33,18 +35,20 @@ Query rules:
 - No code-search operators (`repo:`, `path:`, `language:`). Scope with `--responses-allowed-domains`.
 - One search per sub-question is usually enough; to check a claim, fetch its source instead of searching again. Search again only for a gap you can name. Do not carry the previous round's conclusion words into the new question; for the same X handle, change the gap, not the phrasing.
 
+Leave Search's deadline at 240s. If a deadline is necessary, allow at least 120s when possible and give the shell longer. Background slow searches rather than killing and restarting them: the upstream may still bill a timed-out request.
+
 ## Search Source
 
 Default is web. `--source x` for what people are saying, a named account's posts, a thread, or a claim only circulating on X. `--source both` for a current event where reporting and reaction both matter. `--source x` cannot fall back to the web.
 
 - For "is it available now / current state" questions, start with `--x-from-date` 60–90 days back; widen only if empty (`diagnostics.warnings` says when the window read no posts). Old issues explain history, not the present.
 - X posts are personal statements: cite handle and date (both live in `answer.text`, not the card), keep claims separate from confirmations, confirm facts at the official source.
-- Cost: when an X search reports `responses_tool_calls.total` above 6, add `--responses-parallel-tool-calls false` next time: one call per turn, so `max_turns` caps the count; below 6 it saves nothing.
+- `--search-budget N` asks for N searches in total (default 6, X gets up to 4 within that). Not a billing cap. Relays may ignore `--responses-parallel-tool-calls false`. Check `diagnostics.search_budget`, `cost_usd` and `responses_model` before repeating a costly search.
 - Handle filters, dates, media flags, card fields: `references/x-search.md`.
 
 ## Fetch Cost
 
-- X posts: `auto` tries Direct first (free, main post with date). `--provider firecrawl` only for the thread or replies; about 30 credits per post.
+- X posts: `auto` tries Direct first (free, main post with date). Use `--provider firecrawl` for replies only when needed; `provider_attempts[].credits_used` varies by page.
 - Fetch only evidence that would change the conclusion: one or two URLs per turn, a representative post or two for experience reports, never re-fetch text you have. Reddit and YouTube return shells from every provider. WeChat articles (`mp.weixin.qq.com`) need `--provider deepseek` or `--provider firecrawl`; the others get a verification page.
 - The same URL again within 15 minutes comes from a local cache (no provider call); a different `--provider` or `--no-cache` fetches anew.
 - When citing decisive evidence, record date, model version, client, and login method.
@@ -53,10 +57,10 @@ Default is web. `--source x` for what people are saying, a named account's posts
 
 Every script prints one JSON object, also on failure (non-zero exit, stderr line).
 
-- `error`: read `error.message`, `error.code`, `diagnostics.provider_attempts`. Change something before retrying (query, `--provider`, `--model`). `DEADLINE_EXCEEDED`: the whole command hit its time budget (default 240s, `--deadline N`).
+- Read `error.code`, `error.message` and `diagnostics.provider_attempts`. On `GROK_AUTH_FAILED` or `GROK_QUOTA_EXHAUSTED`, stop sending searches. A relay can say “Invalid token” when out of funds. Check balance, endpoint and key. After a top-up use `--retry-now` once to bypass the 60s cooldown. If needed use native web search for web questions, not as a substitute for X-only results.
 - A line starting with `[grok-search]` inside `content.text` or `answer.text` changes how to read it: the text was cut (the line says where the rest is), the page redirected to the site's home page, or the provider got no text. `diagnostics.warnings` repeats these and adds the rest: providers skipped (e.g. Firecrawl in cooldown) or failed, a relay serving another model than requested. `diagnostics.provider_attempts` lists each provider tried.
 - Search: `answer.text`, then `sources.items` (up to 12 of Grok's sources, cited ones kept first, so a cited link may appear only in `answer.text`). `source_type` `citation` = used in the answer, `searched` = only listed; `opened: true` = Grok read the page. `sources.raw_path` always points to the run record (full list, answer, tool calls); read it in chunks only when the cards are not enough. Check `diagnostics.cost_usd` and `diagnostics.search_budget` (advisory budget vs. calls made).
-- Fetch: `content.text`, up to `--max-chars` characters (default 12000) from `--offset` (default 0); `content.chars` counts page text only. A cut page ends with a `[grok-search]` line giving the next `--offset` and `content.full_path`: continue from there instead of raising `--max-chars`. stdout stays under 45KB whatever `--max-chars` says. Non-HTML files come back as served (JSON re-indented). `metadata` has title/author/published_at when the provider had them. `diagnostics.run_path` is the run record.
+- Fetch: read `content.text`. On long pages use `--find TEXT` (literal, case-insensitive) with `--context N` characters per side (default 300). `content.match_count` counts matches in the full page. For sequential reading use `--offset` instead, following the cut notice. Both reuse cached pages; `content.full_path` points to the original. `--max-chars` defaults to 12000; stdout is capped at 45KB.
 - Map: `urls`; fetch the few you need. A URL with a path maps that path and below, on that site only; map the site root for the whole site.
 
 Provider order, proxy, cooldown, config errors: `references/providers.md`. Multi-part or conflicting research: `references/planning.md` first.

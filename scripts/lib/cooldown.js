@@ -1,4 +1,5 @@
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { debugLog } from "./http.js";
 
@@ -81,4 +82,62 @@ export async function clearFirecrawlCooldown(config) {
 
 export function cooldownSkipMessage(record) {
   return `cooldown until ${record.until} (${record.reason || "credits"})`;
+}
+
+// A relay can reject a still-valid key until the account is topped up. Remember only the
+// rejection class and a short expiry, separately for each endpoint and key, never the reply.
+const GROK_COOLDOWN_MS = 60_000;
+
+function grokCooldownPath(config) {
+  if (!config?.stateDir || !config.grokApiUrl || !config.grokApiKey) return null;
+  const fingerprint = createHash("sha256").update(config.grokApiUrl.replace(/\/+$/, "")).update("\0").update(config.grokApiKey).digest("hex");
+  return path.join(config.stateDir, `grok-cooldown-${fingerprint}.json`);
+}
+
+export async function readGrokCooldown(config) {
+  const file = grokCooldownPath(config);
+  if (!file) return null;
+  let record;
+  try {
+    record = JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (record?.failure !== "auth" && record?.failure !== "quota") return null;
+  if (typeof record.until !== "string") return null;
+  const until = Date.parse(record.until);
+  const now = Date.now();
+  if (!Number.isFinite(until) || until > now + GROK_COOLDOWN_MS) return null;
+  if (until <= now) {
+    await unlink(file).catch(() => {});
+    return null;
+  }
+  return { failure: record.failure, until: new Date(until).toISOString() };
+}
+
+export async function recordGrokCooldown(config, failure) {
+  const file = grokCooldownPath(config);
+  if (!file) return null;
+  const until = new Date(Date.now() + GROK_COOLDOWN_MS).toISOString();
+  const temporary = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
+    await writeFile(temporary, JSON.stringify({ failure, until }), { flag: "wx", mode: 0o600 });
+    await rename(temporary, file);
+    return until;
+  } catch (error) {
+    if (error.code !== "EEXIST") await unlink(temporary).catch(() => {});
+    debugLog(config, `Grok cooldown write skipped: ${error.code}`);
+    return null;
+  }
+}
+
+export async function clearGrokCooldown(config) {
+  const file = grokCooldownPath(config);
+  if (!file) return;
+  try {
+    await unlink(file);
+  } catch (error) {
+    if (error.code !== "ENOENT") debugLog(config, `Grok cooldown clear skipped: ${error.code}`);
+  }
 }

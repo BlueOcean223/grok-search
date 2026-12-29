@@ -206,7 +206,7 @@ async function grokArm(c, ref, { keywords = false } = {}) {
 async function proArm(c, ref) {
   const res = await dsPost("/responses", {
     model: "deepseek-v4-pro",
-    instructions: searchPrompt,
+    instructions: searchPrompt(),
     input: userMessage(c, ref),
     tools: [{ type: "web_search" }],
     reasoning: { effort: "low" },
@@ -288,7 +288,7 @@ async function flashArm(c) {
   for (let turn = 0; turn < 10; turn += 1) {
     const res = await dsPost("/responses", {
       model: "deepseek-flash",
-      instructions: searchPrompt,
+      instructions: searchPrompt(),
       input,
       tools: FLASH_TOOLS,
       reasoning: { effort: "low" },

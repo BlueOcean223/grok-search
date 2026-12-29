@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { applyConfigDefaults } from "../scripts/lib/cli.js";
+import { applyConfigDefaults, parseArgv } from "../scripts/lib/cli.js";
 import { grokSearchResult } from "../scripts/lib/grok-responses.js";
-import { runSearch, SEARCH_OPTIONS } from "../scripts/lib/search.js";
+import { runSearch, SEARCH_OPTIONS, SEARCH_POSITIONAL } from "../scripts/lib/search.js";
 
 // runSearch through its own interface: parsed args with their config defaults applied, a config,
 // and the Grok channel as a fake. The fake runs the real parser over a fixture body, so the result
@@ -145,14 +145,12 @@ const grokFromFixture = (body) => async (query, options, cfg) => grokSearchResul
   assert.equal(record.error, null);
 }
 
-// A rate limit and an exhausted quota are errors named as what they are, with the options that
-// were in force.
+const failing = (status, message, fields = {}) => async () => {
+  throw Object.assign(new Error(message), { status, requests: 1, ...fields });
+};
+
+// Neither a burst limit nor a denial specific to a route or model locks out the next request.
 {
-  const failing = (status, message) => async () => {
-    const error = new Error(message);
-    error.status = status;
-    throw error;
-  };
   await assert.rejects(runSearch(baseArgs, config, { grok: failing(429, "HTTP 429: slow down") }), (error) => {
     assert.equal(error.code, "GROK_RATE_LIMITED");
     assert.equal(error.message, "Grok Responses 触发限流: HTTP 429: slow down");
@@ -160,19 +158,127 @@ const grokFromFixture = (body) => async (query, options, cfg) => grokSearchResul
     assert.match(error.diagnostics.warnings[0], /rate limited/);
     return true;
   });
-  await assert.rejects(runSearch(baseArgs, config, { grok: failing(402, "HTTP 402: insufficient credits") }), (error) => {
-    assert.equal(error.code, "GROK_QUOTA_EXHAUSTED");
-    assert.deepEqual(error.diagnostics.grok_error, { code: "QUOTA_EXHAUSTED", message: "HTTP 402: insufficient credits" });
-    assert.equal(error.diagnostics.options.search_source, "web");
-    assert.deepEqual(error.diagnostics.provider_attempts.map((attempt) => [attempt.provider, attempt.ok]), [["grok-responses:xai", false]]);
+  await assert.rejects(runSearch(baseArgs, config, { grok: failing(403, "HTTP 403: insufficient permissions") }), (error) => {
+    assert.equal(error.message, "HTTP 403: insufficient permissions");
+    assert.equal(error.diagnostics.grok_error, undefined);
     return true;
   });
-  // Any other failure is reported unchanged, with the diagnostics attached.
   await assert.rejects(runSearch(baseArgs, config, { grok: failing(524, "HTTP 524: timeout") }), (error) => {
     assert.equal(error.message, "HTTP 524: timeout");
     assert.match(error.diagnostics.warnings[0], /Responses search failed: HTTP 524/);
     return true;
   });
+}
+
+// A relay can report an empty account as "Invalid token". A top-up with the same key can fix it.
+{
+  const cfg = { ...config, stateDir: path.join(stateDir, "relay"), grokApiKey: "test-private-key" };
+  const success = grokFromFixture(responsesBody);
+  let calls = 0;
+  const grok = async (...args) => {
+    calls++;
+    if (calls === 1) throw Object.assign(new Error(`HTTP 401: Invalid token ${cfg.grokApiKey}`), { status: 401, requests: 1 });
+    return success(...args);
+  };
+  const before = Date.now();
+  let until;
+  await assert.rejects(runSearch(baseArgs, cfg, { grok }), (error) => {
+    assert.equal(error.code, "GROK_AUTH_FAILED");
+    assert.match(error.message, /HTTP 401/);
+    assert.match(error.message, /GROK_API_KEY/);
+    assert.match(error.message, /GROK_API_URL/);
+    assert.match(error.diagnostics.warnings[0], /relay.*balance/i);
+    assert.equal(error.diagnostics.grok_error.code, "AUTH_FAILED");
+    assert.equal(error.diagnostics.provider_attempts[0].requests, 1);
+    assert.ok(!`${error.message}${JSON.stringify(error.diagnostics)}`.includes(cfg.grokApiKey));
+    until = error.diagnostics.grok_error.cooldown_until;
+    assert.ok(Date.parse(until) >= before + 60_000 && Date.parse(until) <= Date.now() + 60_000);
+    return true;
+  });
+  const [name] = await readdir(cfg.stateDir);
+  const file = path.join(cfg.stateDir, name);
+  const stored = await readFile(file, "utf8");
+  if (process.platform !== "win32") assert.equal((await stat(file)).mode & 0o777, 0o600);
+  for (const value of [cfg.grokApiKey, cfg.grokApiUrl, "Invalid token", baseArgs.query]) assert.ok(!`${name}${stored}`.includes(value));
+
+  // A different identity gets through, but its success cannot reset the first identity.
+  await runSearch(baseArgs, { ...cfg, grokApiKey: "new-key" }, { grok: success });
+  await runSearch(baseArgs, { ...cfg, grokApiUrl: "https://other.example/v1" }, { grok: success });
+  await assert.rejects(runSearch({ ...baseArgs, query: "another query", searchSource: "x" }, { ...cfg }, { grok }), (error) => {
+    assert.equal(error.code, "GROK_AUTH_FAILED");
+    assert.equal(error.diagnostics.grok_error.code, "AUTH_FAILED");
+    assert.equal(error.diagnostics.grok_error.cooldown_until, until);
+    assert.ok(error.message.includes(until));
+    assert.match(error.message, /--retry-now/);
+    const [attempt] = error.diagnostics.provider_attempts;
+    assert.equal(attempt.skipped, true);
+    assert.equal(attempt.requests, 0);
+    assert.equal(attempt.ok, false);
+    return true;
+  });
+  assert.equal(calls, 1);
+  assert.equal(await readFile(file, "utf8"), stored);
+
+  const retry = parseArgv(["--retry-now", "node release"], { options: SEARCH_OPTIONS, positional: SEARCH_POSITIONAL });
+  const recovered = await runSearch(applyConfigDefaults(retry, SEARCH_OPTIONS, cfg), cfg, { grok });
+  assert.equal(recovered.diagnostics.provider_attempts[0].requests, 1);
+  assert.equal(calls, 2);
+  await runSearch(baseArgs, cfg, { grok });
+  assert.equal(calls, 3);
+}
+
+// Explicit account and payment signals take precedence over the HTTP status.
+for (const [index, [status, message, fields]] of [
+  [401, "HTTP 401: insufficient balance"],
+  [401, "HTTP 401: rejected", { upstreamMessage: "账户余额不足" }],
+  [402, "HTTP 402: payment required"],
+  [403, "HTTP 403: access denied", { upstreamCode: "insufficient_quota" }],
+  [403, "HTTP 403: insufficient credits"],
+  [429, "HTTP 429: credits exhausted", { requests: 2 }],
+  [429, "HTTP 429: too many requests", { upstreamCode: "credits" }],
+].entries()) {
+  const cfg = { ...config, stateDir: path.join(stateDir, `quota-${index}`) };
+  await assert.rejects(runSearch(baseArgs, cfg, { grok: failing(status, message, fields) }), (error) => {
+    assert.equal(error.code, "GROK_QUOTA_EXHAUSTED");
+    assert.equal(error.diagnostics.grok_error.code, "QUOTA_EXHAUSTED");
+    assert.equal(error.diagnostics.options.search_source, "web");
+    const [attempt] = error.diagnostics.provider_attempts;
+    assert.equal(attempt.provider, "grok-responses:xai");
+    assert.equal(attempt.ok, false);
+    assert.equal(attempt.requests, fields?.requests ?? 1);
+    return true;
+  });
+  await assert.rejects(runSearch(baseArgs, cfg, { grok: grokFromFixture(responsesBody) }), (error) => {
+    assert.equal(error.code, "GROK_QUOTA_EXHAUSTED");
+    assert.equal(error.diagnostics.provider_attempts[0].requests, 0);
+    assert.equal(error.diagnostics.provider_attempts[0].skipped, true);
+    return true;
+  });
+}
+
+// Expired, damaged, or inaccessible local state must not cost a search. No waiting for expiry.
+{
+  const cfg = { ...config, stateDir: path.join(stateDir, "expiry") };
+  const success = { grok: grokFromFixture(responsesBody) };
+  const denied = { grok: failing(401, "HTTP 401: insufficient permissions") };
+  await assert.rejects(runSearch(baseArgs, cfg, denied), { code: "GROK_AUTH_FAILED" });
+  const [name] = await readdir(cfg.stateDir);
+  const file = path.join(cfg.stateDir, name);
+  const record = JSON.parse(await readFile(file, "utf8"));
+  for (const text of [JSON.stringify({ ...record, until: new Date(0).toISOString() }), "{broken", JSON.stringify({ ...record, until: "9999-01-01T00:00:00.000Z" })]) {
+    await writeFile(file, text);
+    const result = await runSearch(baseArgs, cfg, success);
+    assert.equal(result.diagnostics.provider_attempts[0].requests, 1);
+  }
+  for (const unavailable of [undefined, file]) {
+    const noState = { ...cfg, stateDir: unavailable };
+    await assert.rejects(runSearch(baseArgs, noState, denied), (error) => {
+      assert.equal(error.code, "GROK_AUTH_FAILED");
+      assert.equal(error.diagnostics.grok_error.cooldown_until, undefined);
+      return true;
+    });
+    await runSearch(baseArgs, noState, success);
+  }
 }
 
 // An empty answer is an error that keeps what the call measured: usage, cost, the served model.

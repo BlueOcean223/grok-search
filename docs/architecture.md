@@ -61,7 +61,7 @@ query
 
 ### Grok 失败
 
-Grok 失败一律报错。402、额度类错误码，或正文带 quota/credit/billing 信号的 429 报 `GROK_QUOTA_EXHAUSTED`；其余重试后仍然 429 的报 `GROK_RATE_LIMITED`；两者在 `diagnostics.grok_error` 里写 `QUOTA_EXHAUSTED` / `RATE_LIMITED`。401/403、404/422、5xx、超时、空 Responses 保留上游信息。
+Grok 失败一律报错。明确的额度信号优先于一般 401：前者报 `GROK_QUOTA_EXHAUSTED`，后者报 `GROK_AUTH_FAILED`，不推断 key 已失效。这两种错误按端点和凭据暂停 60 秒；充值后可用 `--retry-now`，成功即解除。普通 429 重试后仍失败则报 `GROK_RATE_LIMITED`，不触发账户冷却。
 
 ## Fetch 数据流
 
@@ -92,7 +92,7 @@ site URL（两个 provider 都只返回本站、该路径及其下的 URL）
        └─ sitemap：robots.txt 声明的、/sitemap.xml、<路径>/sitemap.xml，索引展开（最多 10 个文件）
 ```
 
-Direct Map 刻意保持浅层，不执行 JavaScript，并忽略自然语言过滤指令。
+`auto` 在 Tavily 失败、列表为空或只回显入口（`limit > 1`）时尝试 Direct Map。若 Direct 没找到新链接，保留 Tavily 的入口并提示。Direct Map 不执行 JavaScript，并忽略自然语言过滤指令。
 
 ## 输出约定
 
@@ -105,10 +105,10 @@ Direct Map 刻意保持浅层，不执行 JavaScript，并忽略自然语言过�
 - `usage`、`cost_in_usd_ticks`、`cost_usd`
 - `search_source`（`web` / `x` / `both`）
 - `responses_web_search_calls`、`responses_x_search_calls`、`responses_tool_calls`——次数取 `usage.server_side_tool_usage_details`（计费口径）与 `output[]` 里 `*_call` item 统计的逐工具较大值；两侧都有中转会漏报，任一单独取值都会报成 0。`responses_tool_calls` 摘要为 `{ total, upstream, trace, by_action, failed? }`，两侧原始计数并列可见
-- `search_budget`——prompt 里的软预算（`prompt_total: 6`，挂 X 时 `prompt_x: 4`）与实际次数并列，`enforced: false`。`used_web` / `used_x` 是计费调用数（含 open_page / find_in_page），`used_searches` / `used_x_searches` 只数检索，`exceeded` 按后者判断（trace 里看不到的计费调用按检索算）；按计费数判断时 199 次里有 47 次被误标超标（2026-09-14 至 10-10）。预算不是硬限制：`max_turns` 限的是 agentic turn，一个 turn 可含多次检索，且只对 X 搜索是硬上限、web 搜索不受它约束，预算只是给模型的建议；`max_tool_calls` 官方直连与两个中转都不生效（2026-09-08 实测，直连 `max_tool_calls: 1` 仍跑 4 次）；`parallel_tool_calls: false` 官方有效、部分中转丢弃，由 `--responses-parallel-tool-calls` 显式发送
+- `search_budget`：`--search-budget N` 调整提示词的检索预算，默认 6，启用 X 时 X 份额取 N 和 4 的较小值。`used_web` / `used_x` 是计费调用数（含打开页面）；`exceeded` 只比较检索次数 `used_searches` / `used_x_searches`。`enforced: false`：服务端可以超出建议次数，一轮也可包含多次调用。
 - `options.instructions_chars`、`options.responses_parallel_tool_calls`（设置时）
 - `responses_model`——中转实际返回的模型，与请求不同时告警
-- `grok_error`（仅 search 报 `GROK_QUOTA_EXHAUSTED` / `GROK_RATE_LIMITED` 时）
+- `grok_error`（认证、额度、限流错误；触发冷却时含 `cooldown_until`）
 - `firecrawl_auth_mode: keyless | api_key`（fetch）
 - `cache`（仅 fetch 命中缓存时）：`{ hit, fetched_at, age_seconds }`
 
@@ -122,7 +122,7 @@ fetch 成功结果在 `<stateDir>/fetch-cache/` 保留 15 分钟（`lib/fetch-ca
 - OpenRouter 使用 `openrouter:web_search`，不追加 `:online`；`x_search` 由 OpenRouter 自动附加在 native 检索上，只能通过顶层 `x_search_filter` 过滤，因此 `--source` 在该路径下不被强制执行并会告警。
 - Tavily/Firecrawl 与 Grok 之间不传递证据正文。
 - Fetch、Map 是内容获取/发现工具，不生成回答。
-- Firecrawl Keyless 受按 IP 的月度与每日限制；配置 key 后使用账户额度和更高限流。X 原帖一次约 30 credits，是 keyless 日额度的三分之一。
+- Firecrawl Keyless 受按 IP 的月度与每日限制；配置 key 后使用账户额度和更高限流。单页消耗见 `provider_attempts[].credits_used`。
 
 ## 边界
 

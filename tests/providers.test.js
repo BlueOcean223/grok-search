@@ -13,7 +13,7 @@ import {
 import { deepseekFetch, unescapeDeepSeekMarkdown } from "../scripts/lib/deepseek.js";
 import { collapseRepeatedLines, directFirstForX, validateXPostContent } from "../scripts/lib/direct-fetch.js";
 import { firecrawlMetadata, firecrawlScrape } from "../scripts/lib/firecrawl.js";
-import { fetchUrl } from "../scripts/lib/providers.js";
+import { fetchUrl, mapUrl } from "../scripts/lib/providers.js";
 import { parseXPostUrl } from "../scripts/lib/sources.js";
 
 const stateDir = await mkdtemp(path.join(tmpdir(), "grok-search-state-"));
@@ -41,6 +41,17 @@ async function withServer(handler, callback) {
     return await callback(`http://127.0.0.1:${server.address().port}`);
   } finally {
     server.close();
+  }
+}
+
+// Keep the real target URL (including its host) without sending any requests to it.
+async function withFetch(handler, callback) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = handler;
+  try {
+    return await callback();
+  } finally {
+    globalThis.fetch = realFetch;
   }
 }
 
@@ -205,6 +216,78 @@ await withServer(
     assert.match(fetched.error, /direct: HTTP 404/);
   }
 );
+
+// A missing raw file or package is not a page a browser could render. Check actual requests,
+// not just the winning provider: no extractor should have spent a credit on these 404s.
+{
+  const raw = "https://raw.githubusercontent.com/owner/repo/main/README.md";
+  const pkg = "https://registry.npmjs.org/@scope%2fmissing";
+  const config = {
+    ...baseConfig,
+    firecrawlApiUrl: "https://firecrawl.test",
+    tavilyApiUrl: "https://tavily.test",
+    tavilyApiKey: "tavily-key",
+    deepseekApiUrl: "https://deepseek.test",
+    deepseekApiKey: "ds-key",
+    retryMaxAttempts: 1,
+  };
+  const scrape = `${config.firecrawlApiUrl}/scrape`;
+  const calls = [];
+  let response;
+  await withFetch(
+    async (url) => {
+      calls.push(url);
+      if (url === scrape) return Response.json({ success: true, data: { markdown: "Rendered page" } });
+      return response;
+    },
+    async () => {
+      for (const [url, type, body] of [
+        [raw, "text/plain; charset=utf-8", "404: Not Found"],
+        [raw.replace("README.md", "LICENSE"), "text/plain", "404: Not Found\n"],
+        [pkg, "application/json; charset=UTF-8", '"Not Found"'],
+        ["https://cdn.example.org/files/README.md?download=1", "text/plain", "Not Found"],
+        ["https://cdn.example.org/app.js", "text/plain", "404: Not Found"],
+        ["https://pypi.org/pypi/missing/json", "application/json", '{"message":"Not Found"}'],
+        ["https://api.example.org/v1/packages/missing", "application/json", '{"error":"Package not found"}'],
+        ["https://api.example.org/v1/files/1", "application/problem+json", '{"detail":"Not Found"}'],
+      ]) {
+        response = new Response(body, { status: 404, headers: { "content-type": type } });
+        const missing = await fetchUrl(url, config);
+        assert.deepEqual(calls.splice(0), [url]);
+        assert.equal(missing.ok, false);
+        assert.equal(missing.provider, "direct");
+        assert.equal(missing.metadata.status, 404);
+        assert.match(missing.error, /^HTTP 404/);
+        assert.equal(missing.error_preview, body);
+        assert.deepEqual(missing.tried.map(untimed), [{ provider: "direct", ok: false, error: missing.error }]);
+      }
+
+      for (const [url, status, type, body] of [
+        [raw, 403, "text/plain", "Forbidden"],
+        [pkg, 503, "application/json", '{"error":"Unavailable"}'],
+        [raw, 404, "text/html", "<title>Not found</title>"],
+        [raw, 404, "text/plain", "<!doctype html><title>Blocked</title>"],
+        [pkg, 404, "text/plain", "Not found"],
+        ["https://github.com/owner/repo/blob/main/README.md", 404, "text/plain", "Access denied"],
+        ["https://example.org/page.html", 404, "text/plain", "Not Found"],
+        ["https://example.org/article?file=readme.md", 404, "text/plain", "Not Found"],
+        ["https://registry.npmjs.org.example.com/file.json", 404, "application/json", "{}"],
+        ["https://api.example.org/user", 404, "application/json", '{"message":"Token not found"}'],
+        ["https://api.example.org/user", 404, "application/json", '{"data":{"error":"Not Found"}}'],
+        ["https://api.example.org/user", 404, "application/json", '{"error":"Not Found",'],
+      ]) {
+        response = new Response(body, { status, headers: { "content-type": type } });
+        const rendered = await fetchUrl(url, config);
+        assert.deepEqual(calls.splice(0), [url, scrape]);
+        assert.equal(rendered.content, "Rendered page");
+      }
+
+      const named = await fetchUrl(raw, config, { provider: "firecrawl" });
+      assert.deepEqual(calls, [scrape]);
+      assert.equal(named.content, "Rendered page");
+    }
+  );
+}
 
 // An error page with no text fails at once too: the empty-markdown retry (a longer waitFor) does
 // not revive a 404, and each try costs a credit.
@@ -811,6 +894,64 @@ assert.equal(
       assert.equal(named.provider, "deepseek");
       assert.deepEqual(steps(named), [["deepseek", true]]);
       assert.deepEqual(calls, ["/blocked", "/js-app", "/js-dead", "/page"]);
+    }
+  );
+}
+
+// Tavily returned just ampcode.com itself while Direct found hundreds of URLs. A self link,
+// even repeated with different fragments or trailing slashes, is not a discovery under auto.
+{
+  const site = "https://ampcode.com";
+  const docs = `${site}/docs`;
+  const config = { ...baseConfig, tavilyApiUrl: "https://tavily.test", tavilyApiKey: "tavily-key" };
+  const endpoint = `${config.tavilyApiUrl}/map`;
+  const calls = [];
+  let results = [`${site}/`];
+  let page = '<a href="/docs">Docs</a>';
+  await withFetch(
+    async (url) => {
+      calls.push(url);
+      if (url === endpoint) return Response.json({ results, response_time: 0.25 });
+      if ((url === site || url === docs) && page !== null) return new Response(page, { headers: { "content-type": "text/html" } });
+      return new Response("Not found", { status: 404 });
+    },
+    async () => {
+      const root = await mapUrl(site, config, { timeout: 1 });
+      assert.equal(root.provider, "direct");
+      assert.deepEqual(root.results, [docs]);
+      assert.deepEqual(root.tried.map(untimed), [
+        { provider: "tavily", ok: false, error: "returned only the entry URL" },
+        { provider: "direct", ok: true },
+      ]);
+
+      results = [`${docs}/`, `${docs}#intro`];
+      page = '<a href="/pricing">Pricing</a><a href="/docs/a">A</a><a href="/docs/b">B</a><a href="/docs/c">C</a>';
+      const scoped = await mapUrl(docs, config, { timeout: 1, limit: 2 });
+      assert.deepEqual(scoped.results, [`${docs}/a`, `${docs}/b`]);
+      assert.match(scoped.warnings.join("\n"), /kept URLs under \/docs/);
+
+      for (page of [null, "", '<a href="/docs/#intro">Intro</a>']) {
+        const retained = await mapUrl(docs, config, { timeout: 1 });
+        assert.equal(retained.ok, true);
+        assert.equal(retained.provider, "tavily");
+        assert.equal(retained.response_time, 0.25);
+        assert.deepEqual(retained.results, results);
+        assert.deepEqual(retained.tried.map((step) => step.provider), ["tavily", "direct"]);
+        assert.match(retained.warnings.join("\n"), page === null ? /Direct Map failed/ : /no additional URLs/);
+      }
+
+      for (const [urls, options] of [
+        [[docs], { limit: 1 }],
+        [[docs], { provider: "tavily" }],
+        [[`${docs}/guide`], {}],
+        [[docs, `${docs}?version=2`], {}],
+      ]) {
+        calls.length = 0;
+        results = urls;
+        const mapped = await mapUrl(docs, config, { timeout: 1, ...options });
+        assert.deepEqual(calls, [endpoint]);
+        assert.deepEqual(mapped.results, urls);
+      }
     }
   );
 }

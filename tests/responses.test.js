@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { inferApiProvider } from "../scripts/lib/config.js";
-import { buildResponsesBody, parseGrokResponses } from "../scripts/lib/grok-responses.js";
+import { buildResponsesBody, grokSearchResult, parseGrokResponses } from "../scripts/lib/grok-responses.js";
 
 const baseOptions = {
   platform: "",
@@ -69,6 +69,26 @@ const webOnlyBody = buildResponsesBody("latest docs", baseOptions, { apiProvider
 assert.deepEqual(webOnlyBody.tools, [{ type: "web_search" }]);
 assert.equal(webOnlyBody.input.length, 2);
 assert.equal(webOnlyBody.input.every((message) => !/X \(Twitter\) evidence/.test(message.content)), true);
+
+// One shared budget across web and X: a small caller budget must not still invite four X searches.
+for (const apiProvider of ["xai", "openrouter"]) {
+  const config = { apiProvider };
+  const options = { ...baseOptions, searchSource: "both", searchBudget: 2 };
+  const { input } = buildResponsesBody("release", options, config);
+  assert.match(input[0].content, /Search budget: 2/);
+  assert.match(input[1].content, /2 X searches/);
+  const data = {
+    output: [{ type: "message", content: [{ type: "output_text", text: "Summary" }] }],
+    usage: { server_side_tool_usage_details: { x_search_calls: 2, web_search_calls: 1 } },
+  };
+  const { diagnostics } = grokSearchResult(data, options, config);
+  assert.equal(diagnostics.search_budget.prompt_x, 2);
+  assert.equal(diagnostics.search_budget.used_searches, 3);
+  assert.equal(diagnostics.search_budget.exceeded, true);
+  const expanded = grokSearchResult(data, { ...options, searchBudget: 8 }, config);
+  assert.equal(expanded.diagnostics.search_budget.prompt_x, 4);
+  assert.equal(expanded.diagnostics.search_budget.exceeded, false);
+}
 
 const xOnlyBody = buildResponsesBody(
   "what is X saying",
@@ -645,7 +665,16 @@ assert.equal(missing.text, "");
 assert.equal(missing.sources.length, 0);
 assert.equal(missing.diagnostics.warnings.length >= 1, true);
 
-console.log("responses fixtures ok");
+// Grok 4.6 relays also append brace markers to source lines and to prose. URL fragments
+// and named Markdown anchors must survive either spelling.
+const schemaUrl = "https://modelcontextprotocol.io/specification/2026-07-28/schema";
+for (const marker of [" {#}", " {render_inline_citation:citation_id=15}"]) {
+  const parsed = parseGrokResponses(answerText(`## Defaults {#defaults}\nFalse.${marker}\nSource: ${schemaUrl}#toolannotations${marker}`));
+  assert.equal(parsed.text, `## Defaults {#defaults}\nFalse.\nSource: ${schemaUrl}#toolannotations`);
+  // Links keep the section in the answer; cards are deduplicated by page.
+  assert.deepEqual(parsed.sources.map((card) => [card.source_type, card.url]), [["citation", schemaUrl]]);
+}
+assert.equal(parseGrokResponses(answerText("The opening token is {#}")).text, "The opening token is {#}");
 
 // xAI's citation render markup leaked into two answers on record (2026-09-17, 10-08). It is
 // stripped; the text and links around it stay, and the links still count as citations.
@@ -676,3 +705,5 @@ assert.deepEqual(
     ["https://x.com/skim71", "citation"],
   ]
 );
+
+console.log("responses fixtures ok");

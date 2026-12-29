@@ -11,7 +11,7 @@ const OPTIONS = {
     default: "auto",
     values: ["auto", "tavily", "direct"],
     value: "auto|tavily|direct",
-    help: "auto (default): Tavily Map when a key is configured, else Direct Map",
+    help: "auto (default): try Direct Map when Tavily is unavailable, returns no URLs,\nor only repeats the entry URL when more than one was requested",
   },
   instructions: { flag: "--instructions", type: "string", value: "TEXT", help: "Natural-language filter for Tavily Map; Direct Map ignores it" },
   maxDepth: { flag: "--max-depth", type: "int", min: 0, default: 1, value: "N", help: "Crawl depth for Tavily Map (default 1); Direct Map reads one level" },
